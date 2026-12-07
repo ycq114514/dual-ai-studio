@@ -1,0 +1,39 @@
+# Dual AI Studio — 运行设置
+app:
+  language: zh            # zh | en
+  theme: auto             # auto | light | dark
+  log_level: INFO         # DEBUG | INFO | WARNING | ERROR
+
+paths:
+  workspaces_root: workspaces
+  db: storage/dual_ai.db
+  logs: logs
+  prompts_dir: prompts
+
+defaults:
+  mode: plan_execute_review   # plan_execute_review | reverse | debate | parallel
+  max_iterations: 3
+  review_threshold: 80
+  timeout_minutes: 60
+  require_human_approval: false
+  allow_paid_api: false        # 默认禁止任何需要单独付费的 API
+  share_files: true
+  require_output_files: true
+
+budget:
+  max_turns: 60
+  max_cost_usd: 0.0
+
+retry:
+  attempts: 3
+
+roles:                          # 角色分配不硬编码，可在此覆盖
+  planner: chatgpt
+  executor: workbuddy
+  reviewer: chatgpt
+  synthesizer: chatgpt
+
+# 角色级适配器参数（不硬编码在代码里）
+role_options:
+  executor:
+    sandbox: workspace-write   # 仅执行者允许在任务工作目录内写文件

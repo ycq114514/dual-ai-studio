@@ -1,0 +1,42 @@
+# Dual AI Studio — Agent 接入配置
+#
+# 两种官方 CLI 接入（均使用现有订阅，不产生额外 API 费用）：
+#   chatgpt   -> ChatGPT.app 内置的官方 Codex CLI
+#   workbuddy -> WorkBuddy.app 内置的官方 WorkBuddy CLI（需一次性 /login）
+#
+# workbuddy.adapter 可选：cli | cdp | ax | manual
+
+agents:
+  chatgpt:
+    type: chatgpt
+    codex:
+      sandbox: read-only          # planner/reviewer 用 read-only；执行者由工作流传入 workspace-write
+      reasoning_effort: high
+      use_user_config: true       # 保留你现有的插件/MCP/技能能力
+      timeout: 900
+
+  workbuddy:
+    type: workbuddy
+    adapter: cli
+    cli:
+      max_turns: 40
+      timeout: 1800
+      output_format: stream-json
+      role_permissions:
+        planner:    {permission_mode: plan}
+        reviewer:   {permission_mode: plan}
+        synthesizer: {permission_mode: plan}
+        executor:   {permission_mode: acceptEdits, skip_permissions: true}
+    cdp:
+      port: 9333
+      app_path: /Applications/WorkBuddy.app
+      poll_interval: 1.5
+      stable_polls: 3
+    ax:
+      bundle_id: com.tencent.workbuddy.mac
+    manual: {}
+
+  # 仅用于模拟测试，绝不能当作真实接入
+  mock:
+    type: mock
+    scenario: normal

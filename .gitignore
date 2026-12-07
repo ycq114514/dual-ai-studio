@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.pytest_tmp/
+
+# Runtime data
+logs/
+workspaces/
+storage/*.db
+storage/*.db-shm
+storage/*.db-wal
+probe/
+probe/**
+
+# Build
+build/
+dist/
+*.spec
+*.app/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

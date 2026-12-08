@@ -97,6 +97,7 @@ class AppContext:
     manager: Optional[TaskManager] = None
     approval: Optional[ApprovalGate] = None
     config_path: Optional[Path] = None
+    agents_config_path: Optional[Path] = None
     prompts_dir: Optional[Path] = None
     data_root: Optional[Path] = None
     db_path: Optional[Path] = None
@@ -128,15 +129,19 @@ def build_app(settings_path: str = "config/settings.yaml",
               db_path: Optional[str] = None) -> AppContext:
     res_root = resource_root()
     dat_root = data_root()
-    bundled_settings = res_root / settings_path
-    config_path = bundled_settings
-    if is_frozen() and not Path(settings_path).is_absolute():
-        config_path = dat_root / "settings.yaml"
-        if not config_path.exists() and bundled_settings.exists():
-            shutil.copy2(bundled_settings, config_path)
+    def config_file(path: str) -> Path:
+        bundled = res_root / path
+        if not is_frozen() or Path(path).is_absolute():
+            return bundled
+        local = dat_root / Path(path).name
+        if not local.exists() and bundled.exists():
+            shutil.copy2(bundled, local)
+        return local
 
+    config_path = config_file(settings_path)
+    agents_config_path = config_file(agents_path)
     settings = load_settings(config_path)
-    agents_cfg = load_agents_config(agents_path)
+    agents_cfg = load_agents_config(agents_config_path)
 
     paths = settings.get("paths", {})
     app_cfg = settings.get("app", {})
@@ -165,7 +170,8 @@ def build_app(settings_path: str = "config/settings.yaml",
 
     return AppContext(settings=settings, agents_cfg=agents_cfg, db=db, artifacts=artifacts,
                       agents=agents, manager=manager, approval=approval,
-                      config_path=config_path, prompts_dir=prompts_dir,
+                      config_path=config_path, agents_config_path=agents_config_path,
+                      prompts_dir=prompts_dir,
                       data_root=dat_root, db_path=db_file)
 
 

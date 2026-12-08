@@ -5,12 +5,13 @@ import asyncio
 import queue
 import sys
 import time
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from core.config import AppContext, build_app, make_spec
+from core.config import AppContext, build_agents, build_app, make_spec
 from core.events import BUS
 from core.types import TaskSpec, WorkflowMode
 from ui import theme as theme_mod
@@ -31,6 +32,11 @@ class LoopThread(QtCore.QThread):
     def run(self) -> None:
         asyncio.set_event_loop(self.loop)
         self.loop.run_forever()
+        pending = asyncio.all_tasks(self.loop)
+        for task in pending:
+            task.cancel()
+        self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        self.loop.close()
 
     def stop(self) -> None:
         self.loop.call_soon_threadsafe(self.loop.stop)
@@ -38,6 +44,8 @@ class LoopThread(QtCore.QThread):
 
 class Bridge(QtCore.QObject):
     event = QtCore.Signal(dict)
+    health_finished = QtCore.Signal(str, int, dict)
+    task_finished = QtCore.Signal(str, object)
     approval_requested = QtCore.Signal(object, object)
     manual_requested = QtCore.Signal(object, object)
 
@@ -47,9 +55,11 @@ class Bridge(QtCore.QObject):
 
     async def consume(self) -> None:
         q = BUS.subscribe()
-        while True:
-            evt = await q.get()
-            self._q.put(evt)
+        try:
+            while True:
+                self._q.put(await q.get())
+        finally:
+            BUS.unsubscribe(q)
 
     def drain(self) -> None:
         while True:
@@ -69,14 +79,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.started_at: Optional[float] = None
         self.task_state: str = "CREATED"
         self.attachments: List[str] = []
+        self._running = False
+        self._closing = False
+        self._health_generation = 0
 
         self.setWindowTitle(tr("app_title"))
-        self.resize(1400, 900)
+        self.resize(1250, 820)
 
         self.loop_thread = LoopThread(self)
         self.loop_thread.start()
         self.bridge = Bridge(self)
         self.bridge.event.connect(self._on_event)
+        self.bridge.health_finished.connect(self._show_health)
+        self.bridge.task_finished.connect(self._task_done)
         self.bridge.approval_requested.connect(self._on_approval)
         self.bridge.manual_requested.connect(self._on_manual)
         asyncio.run_coroutine_threadsafe(self.bridge.consume(), self.loop_thread.loop)
@@ -92,16 +107,22 @@ class MainWindow(QtWidgets.QMainWindow):
         self.poll.timeout.connect(self.bridge.drain)
         self.poll.start(120)
 
-        QtCore.QTimer.singleShot(400, self.refresh_health)
+        QtCore.QTimer.singleShot(250, self.refresh_health)
 
     # ------------------------------------------------------------------ ui
     def _build_ui(self) -> None:
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
         root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(20, 16, 20, 14)
+        root.setSpacing(12)
 
         # top bar
         top = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("Dual AI Studio")
+        title.setObjectName("windowTitle")
+        top.addWidget(title)
+        top.addStretch(1)
         self.agent_chips: Dict[str, QtWidgets.QLabel] = {}
         for key in ("chatgpt", "workbuddy"):
             lab = QtWidgets.QLabel(f"● {tr(key)}: {tr('checking')}")
@@ -109,8 +130,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.agent_chips[key] = lab
             top.addWidget(lab)
         top.addStretch(1)
-        self.btn_refresh = QtWidgets.QPushButton(tr("refresh"))
-        self.btn_refresh.clicked.connect(self.refresh_health)
+        self.btn_refresh = QtWidgets.QPushButton(tr("test_connection"))
+        self.btn_refresh.clicked.connect(lambda: self.refresh_health(deep=True))
         self.btn_settings = QtWidgets.QPushButton(tr("settings"))
         self.btn_settings.clicked.connect(self.open_settings)
         top.addWidget(self.btn_refresh)
@@ -122,7 +143,7 @@ class MainWindow(QtWidgets.QMainWindow):
         splitter.addWidget(self._build_tabs())
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([420, 980])
+        splitter.setSizes([360, 890])
         root.addWidget(splitter, 1)
 
         root.addLayout(self._build_controls())
@@ -131,6 +152,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_task_panel(self) -> QtWidgets.QWidget:
         w = QtWidgets.QWidget()
         v = QtWidgets.QVBoxLayout(w)
+        v.setContentsMargins(0, 4, 12, 4)
+        v.setSpacing(12)
 
         v.addWidget(QtWidgets.QLabel(f"<b>{tr('task_desc')}</b>"))
         self.desc = QtWidgets.QPlainTextEdit()
@@ -169,6 +192,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeout = QtWidgets.QSpinBox()
         self.timeout.setRange(1, 600)
         self.timeout.setValue(60)
+        self._use_task_defaults()
         form.addRow(tr("timeout"), self.timeout)
 
         self.attach_list = QtWidgets.QListWidget()
@@ -180,6 +204,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.cb_approval = QtWidgets.QCheckBox(tr("human_approval"))
         self.cb_paid = QtWidgets.QCheckBox(tr("allow_paid"))
+        defaults = self.ctx.settings.get("defaults", {})
+        self.cb_approval.setChecked(bool(defaults.get("require_human_approval")))
+        self.cb_paid.setChecked(bool(defaults.get("allow_paid_api")))
         self.cb_paid.toggled.connect(
             lambda on: self.lbl_warn.setText(tr("warn_paid") if on else ""))
         self.lbl_warn = QtWidgets.QLabel("")
@@ -215,10 +242,9 @@ class MainWindow(QtWidgets.QMainWindow):
         manual_row.addWidget(self.manual_input)
         manual_row.addWidget(self.btn_manual)
         cv.addLayout(manual_row)
-        self.tabs.addTab(chat, tr("tab_chat"))
-
         self.workflow = WorkflowPanel()
         self.tabs.addTab(self.workflow, tr("tab_workflow"))
+        self.tabs.addTab(chat, tr("tab_chat"))
 
         self.artifacts = ArtifactPanel()
         self.tabs.addTab(self.artifacts, tr("tab_artifacts"))
@@ -301,35 +327,61 @@ class MainWindow(QtWidgets.QMainWindow):
             b.setEnabled(on)
         self.btn_export.setEnabled(bool(self.task_id))
         self.btn_save.setEnabled(bool(self.task_id))
+        self.btn_start.setEnabled(not on)
+        self.btn_settings.setEnabled(not on)
+        self.btn_refresh.setEnabled(not on)
+        self.btn_manual.setEnabled(on)
+        self.manual_input.setEnabled(on)
 
     # ------------------------------------------------------------------ health
-    def refresh_health(self) -> None:
+    def refresh_health(self, deep: bool = False) -> None:
+        if self._closing:
+            return
+        self._health_generation += 1
+        generation = self._health_generation
+
+        async def check(name, agent):
+            try:
+                info = await agent.health_check(deep=deep)
+            except Exception as exc:
+                info = {"ok": False, "detail": str(exc)}
+            self.bridge.health_finished.emit(name, generation, info)
+
         for name, lab in self.agent_chips.items():
             agent = self.ctx.agents.get(name)
             if agent is None:
-                lab.setText(f"● {tr(name)}: 未配置")
-                lab.setStyleSheet("color:#9aa3b2;padding:4px 10px;")
+                self._show_health(name, generation, {"ok": False, "detail": tr("client_not_configured")})
                 continue
-            lab.setText(f"● {tr(name)}: {tr('checking')}")
+            lab.setText(f"{tr(name)} · {tr('checking')}")
+            asyncio.run_coroutine_threadsafe(check(name, agent), self.loop_thread.loop)
 
-            def _done(fut, name=name, lab=lab):
-                try:
-                    info = fut.result()
-                except Exception as e:
-                    info = {"ok": False, "detail": str(e)}
-                ok = bool(info.get("ok"))
-                detail = str(info.get("detail", ""))[:60]
-                color = "#16a34a" if ok else "#dc2626"
-                lab.setText(f"● {tr(name)}: {tr('connected') if ok else tr('disconnected')}"
-                            + (f" — {detail}" if detail else ""))
-                lab.setStyleSheet(f"color:{color};padding:4px 10px;")
-
-            fut = asyncio.run_coroutine_threadsafe(agent.health_check(deep=False),
-                                                   self.loop_thread.loop)
-            fut.add_done_callback(lambda f: QtCore.QTimer.singleShot(
-                0, lambda: _done(f)))
+    def _show_health(self, name: str, generation: int, info: Dict[str, Any]) -> None:
+        if generation != self._health_generation or self._closing:
+            return
+        state, color = "disconnected", "#dc2626"
+        if info.get("ok"):
+            if info.get("auth_verified") is False:
+                state, color = "connection_unverified", "#b45309"
+            else:
+                state, color = "connected", "#16803b"
+        lab = self.agent_chips[name]
+        lab.setText(f"{tr(name)} · {tr(state)}")
+        detail = str(info.get("detail", ""))
+        lab.setToolTip(detail)
+        lab.setStyleSheet(f"color:{color};padding:4px 8px;")
+        if detail:
+            self.logs.append(f"[{tr(name)}] {detail}")
 
     # ------------------------------------------------------------------ actions
+    def _use_task_defaults(self) -> None:
+        defaults = self.ctx.settings.get("defaults", {})
+        index = self.mode.findData(defaults.get("mode", "plan_execute_review"))
+        if index >= 0:
+            self.mode.setCurrentIndex(index)
+        self.max_iter.setValue(int(defaults.get("max_iterations", 3)))
+        self.threshold.setValue(int(defaults.get("review_threshold", 80)))
+        self.timeout.setValue(int(defaults.get("timeout_minutes", 60)))
+
     def add_attachment(self) -> None:
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(self, tr("add_file"))
         for f in files:
@@ -355,48 +407,102 @@ class MainWindow(QtWidgets.QMainWindow):
         return spec
 
     def start_task(self) -> None:
+        if self._running:
+            return
         if not self.desc.toPlainText().strip():
-            QtWidgets.QMessageBox.warning(self, tr("app_title"), "请先填写任务描述。")
+            QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("task_required"))
+            return
+        if not (self.cb_chatgpt.isChecked() or self.cb_workbuddy.isChecked()):
+            QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("agent_required"))
             return
         spec = self._spec()
+        if spec.mode in {WorkflowMode.PARALLEL, WorkflowMode.DEBATE} and len(spec.agents) < 2:
+            QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("two_agents_required"))
+            return
+        missing = [tr(name) for name in spec.agents if name not in self.ctx.agents]
+        if missing:
+            QtWidgets.QMessageBox.warning(
+                self, tr("app_title"), f"{tr('client_not_configured')} · {', '.join(missing)}")
+            return
         self.chat_left.clear()
         self.chat_right.clear()
         self.workflow.reset()
         self.logs.view.clear()
         self.started_at = time.time()
+        self.task_id = spec.id
+        self.task_state = "CREATED"
+        self._running = True
+        self.lbl_task.setText(spec.id)
+        self.lbl_state.setText(tr("status_running"))
+        for label in (self.lbl_elapsed, self.lbl_score, self.lbl_iter, self.lbl_phase):
+            label.clear()
+        self.tabs.setCurrentWidget(self.workflow)
+        self.workflow.set_result(tr("status_running"))
+        self._set_controls_enabled(True)
+        self.btn_export.setEnabled(False)
 
-        def _done(fut):
-            try:
-                task_id, _ = fut.result()
-                self.task_id = task_id
-                self.lbl_task.setText(f"{tr('task_desc')}: {task_id}")
-                self._set_controls_enabled(True)
-            except Exception as e:
-                QtWidgets.QMessageBox.critical(self, tr("app_title"), f"启动失败：{e}")
+        async def run_task():
+            _, task = await self.manager.start(spec)
+            return await task
 
-        fut = asyncio.run_coroutine_threadsafe(
-            self.manager.start(spec, allow_duplicate=True), self.loop_thread.loop)
-        fut.add_done_callback(lambda f: QtCore.QTimer.singleShot(0, lambda: _done(f)))
+        fut = asyncio.run_coroutine_threadsafe(run_task(), self.loop_thread.loop)
+        fut.add_done_callback(lambda result: self.bridge.task_finished.emit(spec.id, result))
+
+    def _task_done(self, task_id, result) -> None:
+        if self._closing or task_id != self.task_id:
+            return
+        self.bridge.drain()
+        self._running = False
+        error = ""
+        try:
+            runtime = result.result()
+            self.task_state = runtime.state.value
+            error = runtime.last_error or ""
+        except CancelledError:
+            self.task_state = "CANCELLED"
+        except Exception as exc:
+            self.task_state = "FAILED"
+            error = str(exc)
+        label = self._state_label(self.task_state)
+        self.lbl_state.setText(label)
+        self.workflow.set_result(label, error)
+        self._set_controls_enabled(False)
+        saved = self.ctx.db.get_task(task_id)
+        self.btn_export.setEnabled(bool(saved))
+        if saved:
+            self.artifacts.set_workspace(str(self.ctx.artifacts.workspace(task_id).root))
+            self.artifacts.set_rows(self.ctx.db.list_artifacts(task_id))
+        self.reload_history()
+
+    @staticmethod
+    def _state_label(state: str) -> str:
+        key = {"COMPLETED": "status_done", "FAILED": "status_failed", "CANCELLED": "status_cancelled",
+               "WAITING_FOR_USER": "status_waiting", "PAUSED": "status_paused"}.get(state)
+        return tr(key) if key else tr("status_running")
 
     def _control(self, what: str) -> None:
         if not self.task_id:
             return
         tid = self.task_id
+        loop = self.loop_thread.loop
         if what == "pause":
-            self.manager.pause(tid)
+            loop.call_soon_threadsafe(self.manager.pause, tid)
             self.task_state = "PAUSED"
+            self.workflow.set_result(tr("status_paused"))
         elif what == "resume":
-            self.manager.resume(tid)
+            loop.call_soon_threadsafe(self.manager.resume, tid)
+            self.workflow.set_result(tr("status_running"))
         elif what == "stop":
-            self.manager.stop(tid)
-        elif what == "rerun":
-            c = self.manager.controls(tid)
-            if c:
-                c.retry_phase = True
-        elif what == "skip":
-            c = self.manager.controls(tid)
-            if c:
-                c.skip_phase = True
+            loop.call_soon_threadsafe(self.manager.stop, tid)
+        else:
+            def adjust() -> None:
+                controls = self.manager.controls(tid)
+                if controls and what == "rerun":
+                    controls.retry_phase = True
+                if controls and what == "skip":
+                    controls.skip_phase = True
+
+            loop.call_soon_threadsafe(adjust)
         self.logs.append(f"[control] {what} -> {tid}")
 
     def cancel_remote(self) -> None:
@@ -408,17 +514,22 @@ class MainWindow(QtWidgets.QMainWindow):
     def force_end(self) -> None:
         if not self.task_id:
             return
-        self.manager.stop(self.task_id)
-        t = self.manager._tasks.get(self.task_id)
-        if t and not t.done():
-            self.loop_thread.loop.call_soon_threadsafe(t.cancel)
+        task_id = self.task_id
+
+        def cancel() -> None:
+            self.manager.stop(task_id)
+            task = self.manager._tasks.get(task_id)
+            if task and not task.done():
+                task.cancel()
+
+        self.loop_thread.loop.call_soon_threadsafe(cancel)
         self.logs.append("[control] force_end")
 
     def send_manual(self) -> None:
         note = self.manual_input.text().strip()
         if not note or not self.task_id:
             return
-        self.manager.inject_instruction(self.task_id, note)
+        self.loop_thread.loop.call_soon_threadsafe(self.manager.inject_instruction, self.task_id, note)
         self.manual_input.clear()
         self.logs.append(f"[manual] {note[:120]}")
 
@@ -439,11 +550,20 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_settings(self) -> None:
         cfg_path = self.ctx.config_path
         dlg = SettingsDialog(self.ctx.settings, self.ctx.agents_cfg, cfg_path, self,
-                             prompts_dir=self.ctx.prompts_dir)
+                             prompts_dir=self.ctx.prompts_dir,
+                             agents_config_path=self.ctx.agents_config_path)
         if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            dlg.apply_to()
+            self.ctx.agents = build_agents(self.ctx.agents_cfg)
+            self.manager.agents = self.ctx.agents
+            self.manager.settings.update(self.ctx.settings)
+            self._wire_approval_and_manual()
+            self._use_task_defaults()
+            defaults = self.ctx.settings.get("defaults", {})
+            self.cb_approval.setChecked(bool(defaults.get("require_human_approval")))
+            self.cb_paid.setChecked(bool(defaults.get("allow_paid_api")))
             set_language((self.ctx.settings.get("app") or {}).get("language", "zh"))
             self._apply_theme()
+            self.refresh_health()
             self.logs.append("[settings] saved")
 
     def reload_history(self) -> None:
@@ -457,6 +577,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.history_table.setItem(i, c, QtWidgets.QTableWidgetItem(v))
 
     def _load_history_task(self) -> None:
+        if self._running:
+            return
         item = self.history_table.currentItem()
         if not item:
             return
@@ -472,13 +594,26 @@ class MainWindow(QtWidgets.QMainWindow):
                 "content": m.get("content", ""), "created_at": m.get("created_at", time.time()),
             })
         self.artifacts.set_rows(detail["artifacts"])
+        self.artifacts.set_workspace(str(self.ctx.artifacts.workspace(tid).root))
         self.task_id = tid
+        self.workflow.reset()
+        for step in detail["steps"]:
+            status = {"done": "done", "failed": "failed", "uncertain": "failed"}.get(step["state"], "idle")
+            self.workflow.set_phase(step["phase"], status, step.get("duration"),
+                                    step.get("error"), step.get("agent"))
+        self.task_state = detail["task"]["state"]
+        label = self._state_label(self.task_state)
+        self.lbl_state.setText(label)
+        self.workflow.set_result(label, detail["task"].get("last_error") or "")
+        self.tabs.setCurrentWidget(self.workflow)
         self._set_controls_enabled(False)
         self.btn_export.setEnabled(True)
         self.lbl_task.setText(f"{tid}")
 
     # ------------------------------------------------------------------ events
     def _on_event(self, evt: Dict[str, Any]) -> None:
+        if evt.get("task_id") != self.task_id:
+            return
         t = evt.get("type")
         if t == "task_created":
             self.task_id = evt.get("task_id")
@@ -488,10 +623,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.logs.append(f"[task] {self.task_id} roles={evt.get('roles')}")
         elif t == "task_state":
             self.task_state = evt.get("state", "")
-            self.lbl_state.setText(f"{tr('state')}: {self.task_state}")
+            self.lbl_state.setText(self._state_label(self.task_state))
         elif t == "phase_start":
-            self.lbl_phase.setText(f"{evt.get('phase')} · {evt.get('agent')}")
-            self.workflow.set_phase(evt.get("phase", ""), "running")
+            phase, agent = evt.get("phase", ""), evt.get("agent", "")
+            label = f"{self.workflow.phase_label(phase)} · {tr(agent)}"
+            self.lbl_phase.setText(label)
+            self.workflow.set_phase(phase, "running", agent=agent)
+            self.workflow.add_activity(f"{time.strftime('%H:%M:%S')}  {label}")
             self.logs.append(f"[phase] {evt.get('phase')} ← {evt.get('agent')}")
         elif t == "phase_end":
             ok = bool(evt.get("ok"))
@@ -505,13 +643,20 @@ class MainWindow(QtWidgets.QMainWindow):
         elif t == "artifact":
             rows = self.manager.detail(evt["task_id"])["artifacts"]
             self.artifacts.set_rows(rows)
+            name = evt.get("artifact", {}).get("name")
+            if name:
+                self.workflow.add_activity(f"{tr('artifact_name')}  {name}")
         elif t == "review":
             rev = evt.get("review", {})
             self.lbl_score.setText(f"{tr('score')}: {rev.get('score')}")
             self.lbl_iter.setText(f"{tr('iteration')}: {evt.get('iteration')}")
         elif t == "decision":
             self.logs.append(f"[decision] {evt.get('outcome')} — {evt.get('reason')}")
+            self.workflow.add_activity(str(evt.get("reason", "")))
         elif t == "verification":
+            outcome = "done" if evt.get("verified") else "failed"
+            self.workflow.set_phase("VERIFY", outcome, error=evt.get("note"))
+            self.workflow.add_activity(f"{tr('verify')} · {tr(f'phase_status_{outcome}')}")
             self.logs.append(f"[verify] verified={evt.get('verified')} {evt.get('note','')}")
         elif t == "injection_blocked":
             self.logs.append(f"[security] {tr('injection_blocked')}: {evt.get('patterns')}")
@@ -520,22 +665,19 @@ class MainWindow(QtWidgets.QMainWindow):
             self.logs.append(f"[retry] {evt.get('agent')} #{evt.get('attempt')} "
                              f"in {evt.get('delay')}s — {evt.get('error','')[:80]}")
         elif t in ("phase_skipped", "phase_rerun"):
+            if t == "phase_skipped":
+                self.workflow.set_phase(evt.get("phase", ""), "skipped")
             self.logs.append(f"[{t}] {evt.get('phase')}")
         elif t == "manual_prompt":
             self.logs.append(f"[manual] waiting for reply: {evt.get('prompt_file')}")
         elif t == "task_finished":
             self.task_state = evt.get("state", "")
-            self.lbl_state.setText(f"{tr('state')}: {self.task_state}")
-            self._set_controls_enabled(False)
-            self.btn_export.setEnabled(True)
-            self.btn_save.setEnabled(True)
-            self.reload_history()
             self.logs.append(f"[done] {self.task_state} in {evt.get('elapsed', 0):.1f}s")
         elif t == "agent_health":
             self.logs.append(f"[health] {evt.get('agent')}: {evt.get('info', {}).get('detail','')}")
 
     def _tick(self) -> None:
-        if self.started_at and self.task_state not in ("COMPLETED", "FAILED", "CANCELLED"):
+        if self.started_at and self._running:
             el = time.time() - self.started_at
             self.lbl_elapsed.setText(f"{tr('elapsed')}: {int(el//60)}m{int(el%60)}s")
 
@@ -593,6 +735,9 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda: fut.set_result(text) if not fut.done() else None)
 
     def shutdown(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         try:
             self.poll.stop()
             self.timer.stop()

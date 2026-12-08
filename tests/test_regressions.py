@@ -17,7 +17,7 @@ from agents.registry import MockAgent
 from adapters.mock_adapter import MockAdapter
 from adapters.workbuddy_cli_adapter import WorkBuddyCliAdapter
 from core.errors import TurnUncertain
-from core.types import AgentRole, TaskSpec, TaskState, TurnResult, WorkflowMode
+from core.types import AgentRole, Phase, TaskRuntime, TaskSpec, TaskState, TurnResult, WorkflowMode
 from orchestrator.evaluator import parse_review
 from orchestrator.task_manager import TaskManager
 from orchestrator.workflow import WorkflowControls, WorkflowEngine
@@ -400,6 +400,30 @@ def test_fingerprint_detects_in_place_modification(tmp_path):
     key = "output/report.md"
     assert key in before and key in after
     assert before[key] != after[key], "in-place rewrite must change the fingerprint"
+
+
+@pytest.mark.parametrize("verdict, expected", [(True, True), (False, False), ("false", False)])
+def test_verification_asks_to_read_deliverables(tmp_path, monkeypatch, verdict, expected):
+    _, artifacts, _, eng = build(tmp_path)
+    task = spec()
+    workspace = artifacts.workspace(task.id)
+    deliverable = workspace.write_text("output", "checked.md", "actual content")
+    eng._exec_outputs[task.id] = [str(deliverable.resolve())]
+    workspace.write_text("research", "plan.md", "planning notes")
+
+    async def read_and_check(runtime, agent, prompt, role, phase, run_id, output_schema):
+        assert agent == "chatgpt"
+        assert phase is Phase.VERIFY
+        assert "直接打开并读取" in prompt
+        assert '["output/checked.md"]' in prompt
+        assert '"executor": "workbuddy", "files_created_or_changed": ["output/checked.md"]' in prompt
+        assert "research/plan.md" not in prompt
+        assert workspace.path("output", "checked.md").read_text() == "actual content"
+        return TurnResult(ok=True, structured={"verified": verdict, "problems": []})
+
+    monkeypatch.setattr(eng, "_turn", read_and_check)
+    verified, _ = run(eng._verify_deliverables(TaskRuntime(spec=task), eng.resolve_roles(task), "run"))
+    assert verified is expected
 
 
 def test_second_round_in_place_edit_reaches_verification(tmp_path):

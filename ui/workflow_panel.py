@@ -7,10 +7,10 @@ from PySide6 import QtCore, QtWidgets
 
 from ui.i18n import tr
 
-PHASES = ["PLAN", "EXECUTE", "REVIEW", "REVISE", "DELIVER"]
+PHASES = ["PLAN", "EXECUTE", "REVIEW", "REVISE", "VERIFY", "DELIVER"]
 LABELS = {
     "PLAN": "phase_plan", "EXECUTE": "phase_execute", "REVIEW": "phase_review",
-    "REVISE": "phase_revise", "DELIVER": "phase_deliver",
+    "REVISE": "phase_revise", "VERIFY": "verify", "DELIVER": "phase_deliver",
 }
 COLORS = {"idle": "#9aa3b2", "running": "#2563eb", "done": "#16a34a",
           "failed": "#dc2626", "skipped": "#d97706"}
@@ -19,59 +19,84 @@ COLORS = {"idle": "#9aa3b2", "running": "#2563eb", "done": "#16a34a",
 class WorkflowPanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.state: Dict[str, Dict] = {p: {"status": "idle", "duration": None, "error": None}
-                                       for p in PHASES}
+        self.state: Dict[str, Dict] = {p: {"status": "idle"} for p in PHASES}
         layout = QtWidgets.QVBoxLayout(self)
-        row = QtWidgets.QHBoxLayout()
+        layout.setContentsMargins(15, 18, 15, 14)
+        layout.setSpacing(16)
+        self.result = QtWidgets.QLabel()
+        self.result.setObjectName("workflowResult")
+        self.result.setWordWrap(True)
+        self.result.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        layout.addWidget(self.result)
+        grid = QtWidgets.QGridLayout()
+        grid.setSpacing(10)
         self.chips: Dict[str, QtWidgets.QFrame] = {}
         self.labels: Dict[str, QtWidgets.QLabel] = {}
         self.details: Dict[str, QtWidgets.QLabel] = {}
         for i, p in enumerate(PHASES):
             box = QtWidgets.QFrame()
-            box.setMinimumWidth(120)
+            box.setObjectName("phaseCard")
+            box.setMinimumHeight(96)
             v = QtWidgets.QVBoxLayout(box)
             lab = QtWidgets.QLabel(tr(LABELS[p]))
             lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             det = QtWidgets.QLabel("")
             det.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             det.setWordWrap(True)
-            det.setStyleSheet("font-size:11px;color:#6b7280;")
+            det.setTextFormat(QtCore.Qt.TextFormat.PlainText)
             v.addWidget(lab)
             v.addWidget(det)
-            row.addWidget(box)
+            grid.addWidget(box, i // 3, i % 3)
             self.chips[p] = box
             self.labels[p] = lab
             self.details[p] = det
-            if i < len(PHASES) - 1:
-                arrow = QtWidgets.QLabel("→")
-                arrow.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                row.addWidget(arrow)
-        layout.addLayout(row)
-        layout.addStretch(1)
+        layout.addLayout(grid)
+        activity_label = QtWidgets.QLabel(tr("workflow_activity"))
+        activity_label.setObjectName("sectionTitle")
+        layout.addWidget(activity_label)
+        self.activity = QtWidgets.QPlainTextEdit()
+        self.activity.setReadOnly(True)
+        self.activity.setMaximumBlockCount(100)
+        layout.addWidget(self.activity, 1)
+        self.set_result(tr("no_task"))
         self.refresh()
 
     def reset(self) -> None:
         for p in PHASES:
-            self.state[p] = {"status": "idle", "duration": None, "error": None}
+            self.state[p] = {"status": "idle"}
         self.refresh()
+        self.activity.clear()
+
+    def add_activity(self, text: str) -> None:
+        self.activity.appendPlainText(text)
+
+    @staticmethod
+    def phase_label(phase: str) -> str:
+        return tr(LABELS[phase]) if phase in LABELS else phase
+
+    def set_result(self, status: str, detail: str = "") -> None:
+        self.result.setText(f"{status}\n{detail}" if detail else status)
 
     def set_phase(self, phase: str, status: str, duration: Optional[float] = None,
-                  error: Optional[str] = None) -> None:
+                  error: Optional[str] = None, agent: Optional[str] = None) -> None:
         if phase not in self.state:
             return
-        self.state[phase] = {"status": status, "duration": duration, "error": error}
+        previous = self.state[phase]
+        self.state[phase] = {"status": status, "agent": agent or previous.get("agent"),
+                             "duration": previous.get("duration") if duration is None else duration,
+                             "error": error}
         self.refresh()
 
     def refresh(self) -> None:
         for p in PHASES:
             st = self.state[p]
             color = COLORS.get(st["status"], COLORS["idle"])
-            self.chips[p].setStyleSheet(
-                f"QFrame {{ border:2px solid {color}; border-radius:10px; padding:8px; }}"
-                f"QLabel {{ color:{color}; }}")
-            bits = []
-            if st["duration"] is not None:
+            self.chips[p].setStyleSheet(f"QFrame#phaseCard {{ border-left: 3px solid {color}; }}")
+            self.labels[p].setText(tr(LABELS[p]))
+            bits = [tr(f"phase_status_{st['status']}")]
+            if st.get("agent"):
+                bits.append(tr(st["agent"]))
+            if st.get("duration") is not None:
                 bits.append(f"{st['duration']:.1f}s")
-            if st["error"]:
-                bits.append(f"⚠ {st['error'][:40]}")
-            self.details[p].setText("<br/>".join(bits))
+            self.details[p].setText(" · ".join(bits))
+            self.chips[p].setToolTip(st.get("error") or "")

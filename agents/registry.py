@@ -35,7 +35,8 @@ class CodexAgent(BaseAgent):
     display_name = "ChatGPT (Codex CLI)"
 
     def __init__(self, name: str = "chatgpt", config: Optional[Dict[str, Any]] = None):
-        super().__init__(name, CodexCliAdapter(config), config)
+        config = config or {}
+        super().__init__(name, CodexCliAdapter({**config, **(config.get("codex") or {})}), config)
 
 
 class WorkBuddyAgent(BaseAgent):

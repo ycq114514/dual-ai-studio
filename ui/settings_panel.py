@@ -1,6 +1,7 @@
 """Settings dialog: client paths, adapter, workspace, timeouts, retries, theme, cost cap."""
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -13,11 +14,12 @@ from ui.i18n import tr
 class SettingsDialog(QtWidgets.QDialog):
     def __init__(self, settings: Dict[str, Any], agents_cfg: Dict[str, Any],
                  config_path: Optional[Path] = None, parent=None,
-                 prompts_dir: Optional[Path] = None):
+                 prompts_dir: Optional[Path] = None, agents_config_path: Optional[Path] = None):
         super().__init__(parent)
         self.settings = settings
         self.agents_cfg = agents_cfg
         self.config_path = config_path
+        self.agents_config_path = agents_config_path
         self.prompts_dir = prompts_dir or (Path(__file__).resolve().parent.parent / "prompts")
         self.setWindowTitle(tr("settings"))
         self.resize(620, 520)
@@ -79,8 +81,8 @@ class SettingsDialog(QtWidgets.QDialog):
         form.addRow(tr("language"), self.language)
         form.addRow(tr("theme"), self.theme)
         form.addRow(tr("log_level"), self.log_level)
-        form.addRow(f"Codex {tr('cli_path')}", self.codex_path)
-        form.addRow(f"WorkBuddy {tr('cli_path')}", self.wb_cli)
+        form.addRow("Codex CLI", self._path_picker(self.codex_path))
+        form.addRow("WorkBuddy CLI", self._path_picker(self.wb_cli))
         form.addRow(f"WorkBuddy {tr('adapter')}", self.wb_adapter)
         form.addRow(tr("workdir"), self.workspaces)
         form.addRow(f"{tr('timeout')} (CLI)", self.timeout)
@@ -99,7 +101,7 @@ class SettingsDialog(QtWidgets.QDialog):
             QtWidgets.QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Save).setText(tr("save"))
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Cancel).setText(tr("cancel"))
-        buttons.accepted.connect(self.accept)
+        buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
 
         layout = QtWidgets.QVBoxLayout(self)
@@ -110,6 +112,28 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def _open_prompts(self) -> None:
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(self.prompts_dir)))
+
+    def _path_picker(self, field: QtWidgets.QLineEdit) -> QtWidgets.QHBoxLayout:
+        row = QtWidgets.QHBoxLayout()
+        button = QtWidgets.QPushButton(tr("browse"))
+
+        def choose() -> None:
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(self, tr("cli_path"), field.text())
+            if path:
+                field.setText(path)
+
+        button.clicked.connect(choose)
+        row.addWidget(field, 1)
+        row.addWidget(button)
+        return row
+
+    def _save(self) -> None:
+        try:
+            self.apply_to()
+        except (OSError, ValueError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("settings"), str(exc))
+            return
+        self.accept()
 
     def values(self) -> Dict[str, Any]:
         return {
@@ -131,24 +155,28 @@ class SettingsDialog(QtWidgets.QDialog):
 
     def apply_to(self) -> None:
         v = self.values()
-        self.settings.setdefault("app", {}).update(v["app"])
-        self.settings.setdefault("paths", {}).update(v["paths"])
-        self.settings.setdefault("defaults", {}).update(v["defaults"])
-        self.settings.setdefault("budget", {}).update(v["budget"])
-        self.settings.setdefault("retry", {}).update(v["retry"])
-        self.settings["concurrency"] = v["concurrency"]
+        for key in ("codex_binary", "workbuddy_cli"):
+            path = v[key]
+            if path:
+                candidate = Path(path).expanduser().resolve()
+                if not candidate.is_file():
+                    raise ValueError(f"{tr('cli_path_missing')}\n{candidate}")
+                v[key] = str(candidate)
 
-        agents = self.agents_cfg.setdefault("agents", {})
+        settings = deepcopy(self.settings)
+        agents_cfg = deepcopy(self.agents_cfg)
+        for key in ("app", "paths", "defaults", "budget", "retry"):
+            settings.setdefault(key, {}).update(v[key])
+        settings["concurrency"] = v["concurrency"]
+        agents = agents_cfg.setdefault("agents", {})
         wb = agents.setdefault("workbuddy", {})
         wb["adapter"] = v["workbuddy_adapter"]
         wb.setdefault("cli", {})["cli_path"] = v["workbuddy_cli"]
         wb["cli"]["timeout"] = v["workbuddy_timeout_minutes"] * 60
         agents.setdefault("chatgpt", {}).setdefault("codex", {})["binary"] = v["codex_binary"]
 
-        if self.config_path:
-            try:
-                self.config_path.write_text(
-                    yaml.safe_dump(self.settings, allow_unicode=True, sort_keys=False),
-                    encoding="utf-8")
-            except Exception:
-                pass
+        for path, data in ((self.config_path, settings), (self.agents_config_path, agents_cfg)):
+            if path:
+                path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        self.settings.update(settings)
+        self.agents_cfg.update(agents_cfg)

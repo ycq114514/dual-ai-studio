@@ -19,19 +19,36 @@ class ArtifactPanel(QtWidgets.QWidget):
             tr("artifact_size"), tr("artifact_hash"), tr("artifact_review")])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.doubleClicked.connect(self._open)
-        layout.addWidget(self.table)
-        btn = QtWidgets.QPushButton(tr("open_folder"))
-        btn.clicked.connect(self._open_workspace)
-        layout.addWidget(btn)
+        self.table.itemSelectionChanged.connect(self._preview_current)
+        layout.addWidget(self.table, 3)
+        self.preview = QtWidgets.QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setPlaceholderText(tr("preview_empty"))
+        layout.addWidget(self.preview, 2)
+        buttons = QtWidgets.QHBoxLayout()
+        self.open_file = QtWidgets.QPushButton(tr("open_file"))
+        self.open_file.setEnabled(False)
+        self.open_file.clicked.connect(self._open)
+        self.open_folder = QtWidgets.QPushButton(tr("open_folder"))
+        self.open_folder.setEnabled(False)
+        self.open_folder.clicked.connect(self._open_workspace)
+        buttons.addWidget(self.open_file)
+        buttons.addWidget(self.open_folder)
+        buttons.addStretch()
+        layout.addLayout(buttons)
         self.workspace: str = ""
 
     def set_workspace(self, path: str) -> None:
         self.workspace = path
+        self.open_folder.setEnabled(bool(path))
 
     def set_rows(self, artifacts: List[Dict]) -> None:
         self.table.setRowCount(0)
+        self.preview.clear()
+        self.open_file.setEnabled(False)
         for a in artifacts:
             r = self.table.rowCount()
             self.table.insertRow(r)
@@ -44,13 +61,33 @@ class ArtifactPanel(QtWidgets.QWidget):
                     item.setData(QtCore.Qt.ItemDataRole.UserRole, a.get("path", ""))
                 self.table.setItem(r, c, item)
 
+    def _selected_path(self) -> Path | None:
+        items = self.table.selectedItems()
+        if not items or not self.workspace:
+            return None
+        raw = self.table.item(items[0].row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
+        if raw:
+            path = Path(raw).resolve()
+            if path.is_relative_to(Path(self.workspace).resolve()) and path.is_file():
+                return path
+        return None
+
+    def _preview_current(self) -> None:
+        path = self._selected_path()
+        self.open_file.setEnabled(path is not None)
+        self.preview.clear()
+        if path and path.suffix.lower() in {".md", ".txt", ".json", ".csv", ".tsv", ".log"}:
+            try:
+                with path.open(encoding="utf-8", errors="replace") as stream:
+                    data = stream.read(50_001)
+                self.preview.setPlainText(data[:50_000] + ("\n…" if len(data) > 50_000 else ""))
+            except OSError as exc:
+                self.preview.setPlainText(str(exc))
+
     def _open(self) -> None:
-        item = self.table.currentItem()
-        if not item:
-            return
-        path = self.table.item(item.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
-        if path:
-            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(path))
+        path = self._selected_path()
+        if path is not None:
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
     def _open_workspace(self) -> None:
         if self.workspace:

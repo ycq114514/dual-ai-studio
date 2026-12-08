@@ -37,6 +37,12 @@ def stylesheet(mode: str = "auto") -> str:
     c = palette_for(mode)
     return f"""
     QWidget {{ background: {c['bg']}; color: {c['text']}; font-size: 13px; }}
+    QLabel#windowTitle {{ font-size: 23px; font-weight: 700; }}
+    QLabel#sectionTitle {{ font-weight: 600; }}
+    QLabel#workflowResult {{ font-size: 18px; font-weight: 600; padding: 10px 0; }}
+    QFrame#phaseCard {{ background: {c['panel']}; border: 1px solid {c['border']};
+                       border-radius: 8px; }}
+    QFrame#phaseCard QLabel {{ background: transparent; }}
     QGroupBox {{ border: 1px solid {c['border']}; border-radius: 8px; margin-top: 10px; padding: 10px; }}
     QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 4px; color: {c['muted']}; }}
     QPushButton {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 6px;
@@ -44,6 +50,7 @@ def stylesheet(mode: str = "auto") -> str:
     QPushButton:hover {{ border-color: {c['accent']}; }}
     QPushButton:disabled {{ color: {c['muted']}; border-color: {c['border']}; }}
     QPushButton#primary {{ background: {c['accent']}; color: #fff; border: none; }}
+    QPushButton#primary:disabled {{ background: {c['border']}; color: {c['muted']}; }}
     QLineEdit, QPlainTextEdit, QTextBrowser, QComboBox, QSpinBox, QDoubleSpinBox, QTableWidget {{
         background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 6px; padding: 4px; }}
     QTabBar::tab {{ padding: 6px 14px; border: 1px solid {c['border']}; border-bottom: none;

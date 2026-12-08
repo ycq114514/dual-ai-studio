@@ -46,6 +46,7 @@ class Phase(str, Enum):
     EXECUTE = "EXECUTE"
     REVIEW = "REVIEW"
     REVISE = "REVISE"
+    VERIFY = "VERIFY"
     SYNTHESIZE = "SYNTHESIZE"
     DELIVER = "DELIVER"
 

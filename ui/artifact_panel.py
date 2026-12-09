@@ -7,9 +7,13 @@ from typing import Dict, List
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.i18n import tr
+from core.errors import DualAIError
+from storage.artifact_manager import Workspace
+from security.sandbox import TEXT_EXTENSIONS
 
 
 class ArtifactPanel(QtWidgets.QWidget):
+    file_restored = QtCore.Signal(str, str)
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QtWidgets.QVBoxLayout(self)
@@ -37,13 +41,22 @@ class ArtifactPanel(QtWidgets.QWidget):
         self.open_folder.clicked.connect(self._open_workspace)
         buttons.addWidget(self.open_file)
         buttons.addWidget(self.open_folder)
+        self.diff = QtWidgets.QPushButton(tr("view_diff"))
+        self.diff.clicked.connect(self._show_diff)
+        buttons.addWidget(self.diff)
+        self.restore = QtWidgets.QPushButton(tr("restore_file"))
+        self.restore.clicked.connect(self._restore)
+        buttons.addWidget(self.restore)
         buttons.addStretch()
         layout.addLayout(buttons)
         self.workspace: str = ""
+        self.restore_enabled = False
+        self._update_file_actions()
 
     def set_workspace(self, path: str) -> None:
         self.workspace = path
         self.open_folder.setEnabled(bool(path))
+        self._update_file_actions()
 
     def set_rows(self, artifacts: List[Dict]) -> None:
         self.table.setRowCount(0)
@@ -52,7 +65,9 @@ class ArtifactPanel(QtWidgets.QWidget):
         for a in artifacts:
             r = self.table.rowCount()
             self.table.insertRow(r)
-            vals = [a.get("name", ""), a.get("agent", ""), str(a.get("iteration", 0)),
+            path = Path(a.get("path") or "")
+            name = path.relative_to(self.workspace).as_posix() if self.workspace and path.is_relative_to(self.workspace) else a.get("name", "")
+            vals = [name, a.get("agent", ""), str(a.get("iteration", 0)),
                     f"{a.get('size', 0)/1024:.1f} KB", str(a.get("sha256", ""))[:12],
                     a.get("review_status", "")]
             for c, v in enumerate(vals):
@@ -60,6 +75,7 @@ class ArtifactPanel(QtWidgets.QWidget):
                 if c == 0:
                     item.setData(QtCore.Qt.ItemDataRole.UserRole, a.get("path", ""))
                 self.table.setItem(r, c, item)
+        self._update_file_actions()
 
     def _selected_path(self) -> Path | None:
         items = self.table.selectedItems()
@@ -75,14 +91,53 @@ class ArtifactPanel(QtWidgets.QWidget):
     def _preview_current(self) -> None:
         path = self._selected_path()
         self.open_file.setEnabled(path is not None)
+        self._update_file_actions()
         self.preview.clear()
-        if path and path.suffix.lower() in {".md", ".txt", ".json", ".csv", ".tsv", ".log"}:
+        if path and path.suffix.lower() in TEXT_EXTENSIONS:
             try:
                 with path.open(encoding="utf-8", errors="replace") as stream:
                     data = stream.read(50_001)
                 self.preview.setPlainText(data[:50_000] + ("\n…" if len(data) > 50_000 else ""))
             except OSError as exc:
                 self.preview.setPlainText(str(exc))
+
+    def set_restore_enabled(self, enabled):
+        self.restore_enabled = enabled
+        self._update_file_actions()
+
+    def _update_file_actions(self):
+        path = self._selected_path()
+        available = bool(path and path.is_relative_to(Path(self.workspace) / "output")
+                         and (Path(self.workspace) / "logs/output-history/original").is_dir())
+        self.diff.setEnabled(available)
+        self.restore.setEnabled(available and self.restore_enabled)
+
+    def _workspace(self):
+        root = Path(self.workspace)
+        return Workspace(root.parent, root.name)
+
+    def _show_diff(self):
+        path = self._selected_path()
+        if path:
+            try:
+                self.preview.setPlainText(self._workspace().output_diff(path))
+            except (OSError, ValueError, DualAIError) as exc:
+                self.preview.setPlainText(str(exc))
+
+    def _restore(self):
+        path = self._selected_path()
+        if not self.restore_enabled or not path:
+            return
+        answer = QtWidgets.QMessageBox.question(self, tr("restore_file"), tr("restore_confirm"))
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        try:
+            backup = self._workspace().restore_output(path)
+        except (OSError, ValueError, DualAIError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("restore_file"), str(exc))
+            return
+        self.file_restored.emit(str(path), str(backup))
+        self.preview.setPlainText(f"{tr('restore_saved')} {backup}")
 
     def _open(self) -> None:
         path = self._selected_path()

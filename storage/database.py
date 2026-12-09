@@ -145,6 +145,26 @@ CREATE TABLE IF NOT EXISTS errors (
 );
 CREATE INDEX IF NOT EXISTS idx_errors_task ON errors(task_id, created_at);
 
+CREATE INDEX IF NOT EXISTS idx_tasks_state_created ON tasks(state, created_at);
+
+CREATE TABLE IF NOT EXISTS project_notes (
+  project_key TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  markdown TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_deliveries (
+  task_id TEXT PRIMARY KEY,
+  project_key TEXT NOT NULL,
+  name TEXT NOT NULL,
+  title TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_project_deliveries
+  ON project_deliveries(project_key, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -368,6 +388,57 @@ class Database:
         else:
             rows = self._query("SELECT * FROM errors ORDER BY created_at DESC LIMIT ?", (limit,))
         return [dict(r) for r in rows]
+
+    def queued_tasks(self):
+        return [dict(row) for row in self._query(
+            "SELECT * FROM tasks WHERE state='QUEUED' ORDER BY created_at, id")]
+
+    def claim_next_task(self):
+        with self._lock:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                row = self._conn.execute(
+                    "SELECT * FROM tasks WHERE state='QUEUED' ORDER BY created_at, id LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    self._conn.execute(
+                        "UPDATE tasks SET state='CREATED', updated_at=? WHERE id=?",
+                        (time.time(), row["id"]))
+                    return dict(row)
+        return None
+
+    def cancel_queued_task(self, task_id):
+        now = time.time()
+        cur = self._exec(
+            "UPDATE tasks SET state='CANCELLED', finished_at=?, updated_at=? "
+            "WHERE id=? AND state='QUEUED'", (now, now, task_id))
+        return cur.rowcount == 1
+
+    def project_names(self):
+        return [row["name"] for row in self._query(
+            """SELECT MIN(name) AS name FROM (
+                 SELECT project_key, name FROM project_notes
+                 UNION ALL SELECT project_key, name FROM project_deliveries
+               ) GROUP BY project_key ORDER BY name COLLATE NOCASE""")]
+
+    def project_notes(self, project_key):
+        rows = self._query("SELECT markdown FROM project_notes WHERE project_key=?", (project_key,))
+        return rows[0]["markdown"] if rows else ""
+
+    def save_project_notes(self, project_key, name, markdown):
+        self._exec(
+            "INSERT INTO project_notes VALUES(?,?,?,?) ON CONFLICT(project_key) "
+            "DO UPDATE SET name=excluded.name, markdown=excluded.markdown, updated_at=excluded.updated_at",
+            (project_key, name, markdown, time.time()))
+
+    def add_project_delivery(self, project_key, name, task_id, title, files):
+        self._exec("INSERT OR REPLACE INTO project_deliveries VALUES(?,?,?,?,?,?)",
+                   (task_id, project_key, name, title, json.dumps(files, ensure_ascii=False), time.time()))
+
+    def project_deliveries(self, project_key):
+        return self._query(
+            "SELECT title, files_json FROM project_deliveries WHERE project_key=? "
+            "ORDER BY created_at DESC LIMIT 5", (project_key,))
 
     def set_setting(self, key: str, value: Any) -> None:
         self._exec(

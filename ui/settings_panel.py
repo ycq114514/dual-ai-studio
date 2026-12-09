@@ -1,6 +1,7 @@
-"""Settings dialog: client paths, adapter, workspace, timeouts, retries, theme, cost cap."""
+"""Settings dialog for clients, models, and application defaults."""
 from __future__ import annotations
 
+import sys
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -9,6 +10,7 @@ import yaml
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ui.i18n import tr
+from ui.agent_profiles import AgentProfiles, EFFORTS, model_picker, saved_models
 
 
 class SettingsDialog(QtWidgets.QDialog):
@@ -22,7 +24,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.agents_config_path = agents_config_path
         self.prompts_dir = prompts_dir or (Path(__file__).resolve().parent.parent / "prompts")
         self.setWindowTitle(tr("settings"))
-        self.resize(620, 520)
+        self.resize(660, 530)
 
         form = QtWidgets.QFormLayout()
         app_cfg = settings.get("app", {})
@@ -33,6 +35,8 @@ class SettingsDialog(QtWidgets.QDialog):
         agents = agents_cfg.get("agents", {})
         wb = agents.get("workbuddy", {})
         cg = agents.get("chatgpt", {})
+        codex = {**cg, **(cg.get("codex") or {})}
+        workbuddy_cli = wb.get("cli") or wb
 
         self.language = QtWidgets.QComboBox()
         self.language.addItems(["zh", "en"])
@@ -47,18 +51,28 @@ class SettingsDialog(QtWidgets.QDialog):
         self.log_level.addItems(["DEBUG", "INFO", "WARNING", "ERROR"])
         self.log_level.setCurrentText(app_cfg.get("log_level", "INFO"))
 
-        self.codex_path = QtWidgets.QLineEdit(cg.get("codex", {}).get("binary", ""))
-        self.codex_path.setPlaceholderText("留空自动探测 ChatGPT.app 内置 codex")
-        self.wb_cli = QtWidgets.QLineEdit(wb.get("cli", {}).get("cli_path", ""))
-        self.wb_cli.setPlaceholderText("留空自动探测 WorkBuddy.app 内置 CLI")
+        self.codex_path = QtWidgets.QLineEdit(codex.get("binary") or "")
+        self.codex_path.setPlaceholderText(tr("cli_autodetect"))
+        self.wb_cli = QtWidgets.QLineEdit(workbuddy_cli.get("cli_path") or "")
+        self.wb_cli.setPlaceholderText(tr("cli_autodetect"))
         self.wb_adapter = QtWidgets.QComboBox()
-        self.wb_adapter.addItems(["cli", "cdp", "ax", "manual"])
+        self.wb_adapter.addItems(["cli", "cdp", "ax", "manual"] if sys.platform == "darwin" else ["cli", "cdp", "manual"])
         self.wb_adapter.setCurrentText(wb.get("adapter", "cli"))
+        self.codex_model = QtWidgets.QLineEdit(codex.get("model") or "")
+        self.wb_model = QtWidgets.QLineEdit(workbuddy_cli.get("model") or "")
+        for field in (self.codex_model, self.wb_model):
+            field.setPlaceholderText(tr("model_placeholder"))
+        self.codex_effort = self._effort_picker(
+            codex.get("reasoning_effort"), EFFORTS["chatgpt"])
+        self.wb_effort = self._effort_picker(
+            workbuddy_cli.get("effort"), EFFORTS["workbuddy"])
+        self.wb_adapter.currentTextChanged.connect(self._set_workbuddy_model_enabled)
+        self._set_workbuddy_model_enabled(self.wb_adapter.currentText())
 
         self.workspaces = QtWidgets.QLineEdit(paths.get("workspaces_root", "workspaces"))
         self.timeout = QtWidgets.QSpinBox()
         self.timeout.setRange(1, 600)
-        self.timeout.setValue(int(wb.get("cli", {}).get("timeout", 1800) // 60))
+        self.timeout.setValue(int(workbuddy_cli.get("timeout", 1800) // 60))
         self.retries = QtWidgets.QSpinBox()
         self.retries.setRange(0, 10)
         self.retries.setValue(int(retry.get("attempts", 3)))
@@ -74,18 +88,14 @@ class SettingsDialog(QtWidgets.QDialog):
         self.paid = QtWidgets.QCheckBox(tr("allow_paid"))
         self.paid.setChecked(bool(defaults.get("allow_paid_api", False)))
         self.mode = QtWidgets.QComboBox()
-        for m in ("plan_execute_review", "reverse", "debate", "parallel"):
+        for m in ("plan_execute_review", "quick", "deep", "collaborative", "reverse", "debate", "parallel"):
             self.mode.addItem(m)
         self.mode.setCurrentText(defaults.get("mode", "plan_execute_review"))
 
         form.addRow(tr("language"), self.language)
         form.addRow(tr("theme"), self.theme)
         form.addRow(tr("log_level"), self.log_level)
-        form.addRow("Codex CLI", self._path_picker(self.codex_path))
-        form.addRow("WorkBuddy CLI", self._path_picker(self.wb_cli))
-        form.addRow(f"WorkBuddy {tr('adapter')}", self.wb_adapter)
         form.addRow(tr("workdir"), self.workspaces)
-        form.addRow(f"{tr('timeout')} (CLI)", self.timeout)
         form.addRow(tr("retry"), self.retries)
         form.addRow(tr("concurrency"), self.concurrency)
         form.addRow(tr("cost_limit"), self.cost_limit)
@@ -104,10 +114,41 @@ class SettingsDialog(QtWidgets.QDialog):
         buttons.accepted.connect(self._save)
         buttons.rejected.connect(self.reject)
 
+        general = QtWidgets.QWidget()
+        general_layout = QtWidgets.QVBoxLayout(general)
+        general_layout.addLayout(form)
+        general_layout.addWidget(prompts_btn)
+        general_layout.addStretch(1)
+
+        clients = QtWidgets.QWidget()
+        client_layout = QtWidgets.QVBoxLayout(clients)
+        codex_group = QtWidgets.QGroupBox("Codex")
+        codex_form = QtWidgets.QFormLayout(codex_group)
+        codex_form.addRow(tr("cli_path"), self._path_picker(self.codex_path))
+        codex_form.addRow(tr("model"), model_picker(self.codex_model,
+                          lambda: saved_models(self.profiles.profiles if hasattr(self, "profiles") else agents, "chatgpt")))
+        codex_form.addRow(tr("reasoning_effort"), self.codex_effort)
+        workbuddy_group = QtWidgets.QGroupBox("WorkBuddy")
+        workbuddy_form = QtWidgets.QFormLayout(workbuddy_group)
+        workbuddy_form.addRow(tr("adapter"), self.wb_adapter)
+        workbuddy_form.addRow(tr("cli_path"), self._path_picker(self.wb_cli))
+        self.wb_model_picker = model_picker(self.wb_model,
+                            lambda: saved_models(self.profiles.profiles if hasattr(self, "profiles") else agents, "workbuddy"))
+        self.wb_model_picker.setEnabled(self.wb_adapter.currentText() == "cli")
+        workbuddy_form.addRow(tr("model"), self.wb_model_picker)
+        workbuddy_form.addRow(tr("reasoning_effort"), self.wb_effort)
+        workbuddy_form.addRow(f"{tr('timeout')} (CLI)", self.timeout)
+        client_layout.addWidget(codex_group)
+        client_layout.addWidget(workbuddy_group)
+        client_layout.addStretch(1)
+
+        tabs = QtWidgets.QTabWidget()
+        tabs.addTab(clients, tr("settings_clients"))
+        self.profiles = AgentProfiles(agents, self._effort_picker, self._path_picker)
+        tabs.addTab(self.profiles, tr("agent_profiles"))
+        tabs.addTab(general, tr("settings_general"))
         layout = QtWidgets.QVBoxLayout(self)
-        layout.addLayout(form)
-        layout.addWidget(prompts_btn)
-        layout.addStretch(1)
+        layout.addWidget(tabs, 1)
         layout.addWidget(buttons)
 
     def _open_prompts(self) -> None:
@@ -126,6 +167,25 @@ class SettingsDialog(QtWidgets.QDialog):
         row.addWidget(field, 1)
         row.addWidget(button)
         return row
+
+    @staticmethod
+    def _effort_picker(current: Optional[str], levels: tuple[str, ...]) -> QtWidgets.QComboBox:
+        picker = QtWidgets.QComboBox()
+        picker.addItem(tr("client_default"), None)
+        for level in levels:
+            picker.addItem(tr(f"effort_{level}"), level)
+        if current and picker.findData(current) < 0:
+            picker.addItem(str(current), current)
+        picker.setCurrentIndex(picker.findData(current) if current else 0)
+        picker.setToolTip(tr("effort_hint"))
+        return picker
+
+    def _set_workbuddy_model_enabled(self, adapter: str) -> None:
+        is_cli = adapter == "cli"
+        if hasattr(self, "wb_model_picker"):
+            self.wb_model_picker.setEnabled(is_cli)
+        self.wb_model.setEnabled(is_cli)
+        self.wb_effort.setEnabled(is_cli)
 
     def _save(self) -> None:
         try:
@@ -149,7 +209,11 @@ class SettingsDialog(QtWidgets.QDialog):
             "concurrency": self.concurrency.value(),
             "workbuddy_adapter": self.wb_adapter.currentText(),
             "codex_binary": self.codex_path.text().strip(),
+            "codex_model": self.codex_model.text().strip() or None,
+            "codex_effort": self.codex_effort.currentData(),
             "workbuddy_cli": self.wb_cli.text().strip(),
+            "workbuddy_model": self.wb_model.text().strip() or None,
+            "workbuddy_effort": self.wb_effort.currentData(),
             "workbuddy_timeout_minutes": self.timeout.value(),
         }
 
@@ -168,12 +232,14 @@ class SettingsDialog(QtWidgets.QDialog):
         for key in ("app", "paths", "defaults", "budget", "retry"):
             settings.setdefault(key, {}).update(v[key])
         settings["concurrency"] = v["concurrency"]
-        agents = agents_cfg.setdefault("agents", {})
+        agents = agents_cfg["agents"] = deepcopy(self.profiles.profiles)
         wb = agents.setdefault("workbuddy", {})
         wb["adapter"] = v["workbuddy_adapter"]
-        wb.setdefault("cli", {})["cli_path"] = v["workbuddy_cli"]
-        wb["cli"]["timeout"] = v["workbuddy_timeout_minutes"] * 60
-        agents.setdefault("chatgpt", {}).setdefault("codex", {})["binary"] = v["codex_binary"]
+        workbuddy_cli = wb.get("cli") or wb
+        workbuddy_cli.update(cli_path=v["workbuddy_cli"], timeout=v["workbuddy_timeout_minutes"] * 60,
+                             model=v["workbuddy_model"], effort=v["workbuddy_effort"])
+        codex = agents.setdefault("chatgpt", {}).setdefault("codex", {})
+        codex.update(binary=v["codex_binary"], model=v["codex_model"], reasoning_effort=v["codex_effort"])
 
         for path, data in ((self.config_path, settings), (self.agents_config_path, agents_cfg)):
             if path:

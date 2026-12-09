@@ -18,14 +18,16 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 import tempfile
-import signal
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from adapters.base_adapter import BaseAdapter, DeltaCallback
+from adapters.cli_process import (cleanup_exited_group, client_prefix, existing_cli, find_node, spawn_options,
+                                  terminate_client, windows_cli)
 from core.errors import AgentConnectionError, AgentTimeout, QuotaExceeded
 from core.logging import get_logger, log_event, summarize
 from core.types import Capabilities, TurnResult
@@ -44,29 +46,16 @@ QUOTA_MARKERS = ("rate limit", "quota", "insufficient", "too many requests", "us
 
 
 def find_workbuddy_cli(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).exists():
-        return explicit
-    env = os.environ.get("WORKBUDDY_CLI_PATH")
-    if env and Path(env).exists():
-        return env
+    configured = existing_cli(explicit, os.environ.get("WORKBUDDY_CLI_PATH"))
+    if configured:
+        return configured
+    if sys.platform == "win32":
+        return windows_cli(("codebuddy", "cbc"))
     for app in APP_CANDIDATES:
-        p = Path(app) / "Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
-        if p.exists():
-            return str(p)
+        candidate = Path(app) / "Contents/Resources/app.asar.unpacked/cli/bin/codebuddy"
+        if path := existing_cli(str(candidate)):
+            return path
     return shutil.which("codebuddy") or shutil.which("cbc")
-
-
-def find_node() -> str:
-    """Prefer the app's own bundled node, then PATH."""
-    for app in APP_CANDIDATES:
-        base = Path(os.path.expanduser("~/.workbuddy")) / "binaries/node/versions"
-        if base.exists():
-            for v in sorted(base.iterdir(), reverse=True):
-                n = v / "bin/node"
-                if n.exists():
-                    return str(n)
-        break
-    return shutil.which("node") or "node"
 
 
 class WorkBuddyCliAdapter(BaseAdapter):
@@ -101,15 +90,14 @@ class WorkBuddyCliAdapter(BaseAdapter):
     async def connect(self) -> None:
         if not self.cli:
             raise AgentConnectionError(
-                "WorkBuddy CLI not found (expected <WorkBuddy.app>/Contents/Resources/"
-                "app.asar.unpacked/cli/bin/codebuddy)."
+                "WorkBuddy CLI not found. Install the official CLI or set its path in Settings."
             )
         self._connected = True
 
     async def disconnect(self) -> None:
         for p in list(self._procs.values()):
             try:
-                p.kill()
+                await terminate_client(p)
             except Exception:
                 pass
         self._procs.clear()
@@ -120,7 +108,8 @@ class WorkBuddyCliAdapter(BaseAdapter):
             return {"ok": False, "detail": "workbuddy cli not found", "adapter": self.name}
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.node, self.cli, "--version",
+                *client_prefix(self.cli, "codebuddy", self.node), "--version",
+                **spawn_options(),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
                 cwd=str(Path.home()),
             )
@@ -153,14 +142,18 @@ class WorkBuddyCliAdapter(BaseAdapter):
 
         # deep check: one minimal real turn
         try:
-            res = await self.send("只回复两个字符：OK。不要使用任何工具。",
-                                  options={"role": "planner", "max_turns": 1}, timeout=180)
+            with tempfile.TemporaryDirectory(prefix="dual-ai-model-") as cwd:
+                res = await self.send("只回复两个字符：OK。不要使用任何工具。",
+                                      options={"role": "planner", "max_turns": 1,
+                                               "model": self.model, "effort": self.effort},
+                                      cwd=cwd, timeout=180)
         except AgentConnectionError as e:
             return {**base, "ok": False, "detail": f"not authenticated: {e}", "auth_verified": True}
         except Exception as e:
             return {**base, "ok": False, "detail": f"deep check failed: {e}", "auth_verified": True}
         return {**base, "ok": bool(res.ok), "auth_verified": True,
-                "detail": "authenticated" if res.ok else f"turn failed: {res.error}"}
+                "detail": (f"model {self.model or 'default'} / {self.effort or 'default'}: authenticated"
+                           if res.ok else f"turn failed: {res.error}")}
 
     # ---------- command ----------
     def _build_cmd(self, prompt: str, session_id: Optional[str], cwd: Optional[str],
@@ -169,13 +162,13 @@ class WorkBuddyCliAdapter(BaseAdapter):
         role = options.get("role")
         prof = dict(self.role_permissions.get(role, {})) if role else {}
         prof.update({k: v for k, v in options.items() if k in
-                     ("permission_mode", "skip_permissions", "max_turns", "model", "effort")})
+                     ("permission_mode", "skip_permissions", "max_turns", "model", "effort", "tools")})
         if options.get("require_human_approval"):
             prof["skip_permissions"] = False
             if prof.get("permission_mode", self.default_permission_mode) != "plan":
                 prof["permission_mode"] = "default"
 
-        cmd = [self.node, self.cli, "-p", "--output-format", self.output_format,
+        cmd = [*client_prefix(self.cli, "codebuddy", self.node), "-p", "--output-format", self.output_format,
                "--max-turns", str(prof.get("max_turns", self.max_turns))]
         perm = prof.get("permission_mode", self.default_permission_mode)
         if perm:
@@ -190,6 +183,8 @@ class WorkBuddyCliAdapter(BaseAdapter):
             cmd += ["--effort", effort]
         if cwd:
             cmd += ["--add-dir", cwd]
+        if "tools" in prof:
+            cmd += ["--tools", prof["tools"]]
         if self.disallowed_tools:
             cmd += ["--disallowedTools", ",".join(self.disallowed_tools)]
         if self.append_system_prompt:
@@ -200,7 +195,8 @@ class WorkBuddyCliAdapter(BaseAdapter):
             cmd += ["--resume", session_id]
         elif new_session_id:
             cmd += ["--session-id", new_session_id]
-        cmd.append(prompt)
+        if prompt:
+            cmd.append(prompt)
         return cmd
 
     # ---------- send ----------
@@ -235,14 +231,13 @@ class WorkBuddyCliAdapter(BaseAdapter):
             if listing:
                 prompt += f"\n\n[可用文件，均位于本任务工作目录内]\n{listing}"
 
-        use_stdin = len(prompt) > 120_000
+        use_stdin = sys.platform == "win32" or len(prompt) > 120_000
         cmd = self._build_cmd("" if use_stdin else prompt, session_id, cwd,
                               output_schema, options, new_session_id)
         log_event(log, "workbuddy send", turn=turn_id, session=session_id or new_session_id,
                   cwd=cwd, role=options.get("role"), prompt=summarize(message, 200))
 
-        err_path = tempfile.mkstemp(prefix="dais_workbuddy_stderr_", suffix=".log")[1]
-        err_file = open(err_path, "wb")
+        err_file = tempfile.TemporaryFile(mode="w+b")
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -252,9 +247,10 @@ class WorkBuddyCliAdapter(BaseAdapter):
                 # inherited pipes open forever and would block our reader.
                 stderr=err_file,
                 cwd=cwd or str(Path.home()),
-                start_new_session=True,
+                **spawn_options(),
             )
         except Exception as e:
+            err_file.close()
             raise AgentConnectionError(f"failed to start workbuddy cli: {e}") from e
 
         self._procs[turn_id] = proc
@@ -262,13 +258,14 @@ class WorkBuddyCliAdapter(BaseAdapter):
         events: List[Dict[str, Any]] = []
         texts: List[str] = []
         final_result: Optional[str] = None
+        structured_output = None
         errors: List[str] = []
         seen_session: Optional[str] = None
         result_is_error = False
         result_usage: Dict[str, Any] = {}
 
         async def _pump() -> None:
-            nonlocal final_result, seen_session, result_is_error, result_usage
+            nonlocal final_result, seen_session, result_is_error, result_usage, structured_output
             assert proc.stdout is not None
             while True:
                 line = await proc.stdout.readline()
@@ -309,7 +306,16 @@ class WorkBuddyCliAdapter(BaseAdapter):
                         if not errors and evt.get("result"):
                             errors.append(str(evt["result"]))
                     else:
-                        final_result = evt.get("result") or final_result
+                        content = evt.get("result")
+                        if isinstance(content, str) and content.strip():
+                            final_result = content
+                        structured = evt.get("structured_output")
+                        if not isinstance(structured, dict):
+                            structured = evt.get("structuredOutput")
+                        if not isinstance(structured, dict) and isinstance(content, dict) and output_schema:
+                            structured = content
+                        if isinstance(structured, dict):
+                            structured_output = structured
                         result_usage = evt.get("usage") or result_usage
                 elif etype in ("error", "stream_error"):
                     errors.append(str(evt.get("error") or evt.get("message") or "error"))
@@ -322,34 +328,33 @@ class WorkBuddyCliAdapter(BaseAdapter):
         try:
             await asyncio.wait_for(self._run(proc, prompt if use_stdin else None, _pump), timeout=timeout)
         except asyncio.TimeoutError:
-            await self._terminate(proc)
+            await terminate_client(proc)
             result.error = f"timeout after {timeout}s"
             result.error_kind = "timeout"
             result.duration = time.time() - started
             result.events = events
             raise AgentTimeout(result.error)
+        except asyncio.CancelledError:
+            await terminate_client(proc)
+            raise
         finally:
             self._procs.pop(turn_id, None)
-
-        stderr_txt = ""
-        try:
+            err_file.seek(0)
+            stderr_txt = err_file.read().decode("utf-8", "replace")
             err_file.close()
-            with open(err_path, "rb") as fh:
-                stderr_txt = fh.read().decode("utf-8", "replace")
-        except Exception:
-            stderr_txt = ""
-        finally:
-            try:
-                os.unlink(err_path)
-            except Exception:
-                pass
 
         result.duration = time.time() - started
         result.events = events
         result.session_id = seen_session or result.session_id
         result.usage = result_usage or {}
         # An error result must never be mistaken for an answer.
-        result.text = "" if result_is_error else (final_result or "\n".join(texts)).strip()
+        if result_is_error:
+            result.text = ""
+        elif output_schema and isinstance(structured_output, dict):
+            result.structured = structured_output
+            result.text = json.dumps(structured_output, ensure_ascii=False)
+        else:
+            result.text = (final_result or "\n".join(texts)).strip()
 
         joined_err = " | ".join(errors) + " " + stderr_txt
         low = joined_err.lower()
@@ -376,7 +381,7 @@ class WorkBuddyCliAdapter(BaseAdapter):
             result.error = (errors[-1] if errors else (stderr_txt[:400] or "no answer"))
             result.error_kind = "empty"
 
-        if output_schema and result.text:
+        if output_schema and result.text and result.structured is None:
             result.structured = _try_json(result.text)
 
         log_event(log, "workbuddy done", turn=turn_id, ok=result.ok, chars=len(result.text),
@@ -409,36 +414,14 @@ class WorkBuddyCliAdapter(BaseAdapter):
             except (asyncio.CancelledError, Exception):
                 pass
         finally:
-            self._kill_group(proc, signal.SIGTERM)
-
-    @staticmethod
-    def _kill_group(proc, sig) -> None:
-        try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except Exception:
-            try:
-                proc.send_signal(sig)
-            except Exception:
-                pass
-
-    async def _terminate(self, proc) -> None:
-        self._kill_group(proc, signal.SIGINT)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=10)
-        except Exception:
-            self._kill_group(proc, signal.SIGKILL)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:
-                pass
-        self._kill_group(proc, signal.SIGKILL)
+            cleanup_exited_group(proc)
 
     async def cancel(self, turn_id: Optional[str] = None) -> bool:
         targets = [self._procs[turn_id]] if turn_id and turn_id in self._procs else list(self._procs.values())
         if not targets:
             return False
         for p in targets:
-            await self._terminate(p)
+            await terminate_client(p)
         return True
 
     async def get_status(self, turn_id: str) -> Dict[str, Any]:

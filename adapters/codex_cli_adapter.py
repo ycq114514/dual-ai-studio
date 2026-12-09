@@ -21,14 +21,16 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 import tempfile
-import signal
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from adapters.base_adapter import BaseAdapter, DeltaCallback
+from adapters.cli_process import (cleanup_exited_group, client_prefix, existing_cli, spawn_options,
+                                  terminate_client, windows_cli)
 from core.errors import (AgentConnectionError, AgentTimeout, QuotaExceeded,
                          UnsupportedCapability)
 from core.logging import get_logger, log_event, summarize
@@ -50,15 +52,12 @@ AUTH_MARKERS = ("not logged in", "please run codex login", "authentication", "un
 
 
 def find_codex_binary(explicit: Optional[str] = None) -> Optional[str]:
-    if explicit and Path(explicit).exists():
-        return explicit
-    env = os.environ.get("CODEX_CLI_PATH")
-    if env and Path(env).exists():
-        return env
-    for c in DEFAULT_BIN_CANDIDATES:
-        if Path(c).exists():
-            return c
-    return shutil.which("codex")
+    configured = existing_cli(explicit, os.environ.get("CODEX_CLI_PATH"))
+    if configured:
+        return configured
+    if sys.platform == "win32":
+        return windows_cli(("codex",))
+    return existing_cli(*DEFAULT_BIN_CANDIDATES) or shutil.which("codex")
 
 
 class CodexCliAdapter(BaseAdapter):
@@ -81,15 +80,14 @@ class CodexCliAdapter(BaseAdapter):
     async def connect(self) -> None:
         if not self.binary:
             raise AgentConnectionError(
-                "Codex CLI not found. Expected it inside ChatGPT.app "
-                "(Contents/Resources/codex-cli/bin/codex)."
+                "Codex CLI not found. Install the official CLI or set its path in Settings."
             )
         self._connected = True
 
     async def disconnect(self) -> None:
         for tid, p in list(self._procs.items()):
             try:
-                p.kill()
+                await terminate_client(p)
             except Exception:
                 pass
         self._procs.clear()
@@ -100,7 +98,8 @@ class CodexCliAdapter(BaseAdapter):
             return {"ok": False, "detail": "codex binary not found", "adapter": self.name}
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.binary, "--version",
+                *client_prefix(self.binary, "codex"), "--version",
+                **spawn_options(),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=30)
@@ -111,7 +110,8 @@ class CodexCliAdapter(BaseAdapter):
         auth = "unknown"
         try:
             proc = await asyncio.create_subprocess_exec(
-                self.binary, "login", "status",
+                *client_prefix(self.binary, "codex"), "login", "status",
+                **spawn_options(),
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
             )
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
@@ -120,6 +120,16 @@ class CodexCliAdapter(BaseAdapter):
             auth = f"login status failed: {e}"
 
         ok = "chatgpt" in auth.lower() or "logged in" in auth.lower()
+        if ok and deep:
+            try:
+                with tempfile.TemporaryDirectory(prefix="dual-ai-model-") as cwd:
+                    probe = await self.send("只回复 OK，不读取文件，不使用工具。",
+                                            options={"sandbox": "read-only"}, cwd=cwd, timeout=180)
+                ok = probe.ok and bool((probe.text or "").strip())
+                auth = f"模型 {self.model or 'default'} / {self.effort or 'default'}："
+                auth += "测试通过" if ok else (probe.error or "空回复")
+            except Exception as exc:
+                ok, auth = False, f"模型测试失败：{exc}"
         return {
             "ok": ok,
             "detail": auth,
@@ -134,7 +144,7 @@ class CodexCliAdapter(BaseAdapter):
     def _build_cmd(self, session_id: Optional[str], cwd: Optional[str],
                    output_schema: Optional[Dict[str, Any]], schema_path: Optional[str],
                    images: List[str], sandbox: Optional[str] = None) -> List[str]:
-        cmd = [self.binary, "exec", "--json", "--skip-git-repo-check",
+        cmd = [*client_prefix(self.binary, "codex"), "exec", "--json", "--skip-git-repo-check",
                "--sandbox", sandbox or self.sandbox_mode, "--color", "never"]
         if not self.use_user_config:
             cmd.append("--ignore-user-config")
@@ -206,8 +216,7 @@ class CodexCliAdapter(BaseAdapter):
         env = dict(os.environ)
         env.setdefault("CODEX_HOME", os.path.expanduser("~/.codex"))
 
-        err_path = tempfile.mkstemp(prefix="dais_codex_stderr_", suffix=".log")[1]
-        err_file = open(err_path, "wb")
+        err_file = tempfile.TemporaryFile(mode="w+b")
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -219,9 +228,10 @@ class CodexCliAdapter(BaseAdapter):
                 cwd=cwd or None,
                 env=env,
                 # own process group so we can clean up MCP/child processes reliably
-                start_new_session=True,
+                **spawn_options(),
             )
         except Exception as e:
+            err_file.close()
             raise AgentConnectionError(f"failed to start codex: {e}") from e
 
         self._procs[turn_id] = proc
@@ -274,32 +284,22 @@ class CodexCliAdapter(BaseAdapter):
         try:
             await asyncio.wait_for(self._run(proc, message, _pump), timeout=timeout)
         except asyncio.TimeoutError:
-            await self._terminate(proc)
+            await terminate_client(proc)
             result.error = f"timeout after {timeout}s"
             result.error_kind = "timeout"
             result.duration = time.time() - started
             result.events = events
             raise AgentTimeout(result.error)
+        except asyncio.CancelledError:
+            await terminate_client(proc)
+            raise
         finally:
             self._procs.pop(turn_id, None)
-            if schema_path:
-                try:
-                    Path(schema_path).unlink(missing_ok=True)
-                except Exception:
-                    pass
-
-        stderr_txt = ""
-        try:
+            err_file.seek(0)
+            stderr_txt = err_file.read().decode("utf-8", "replace")
             err_file.close()
-            with open(err_path, "rb") as fh:
-                stderr_txt = fh.read().decode("utf-8", "replace")
-        except Exception:
-            stderr_txt = ""
-        finally:
-            try:
-                os.unlink(err_path)
-            except Exception:
-                pass
+            if schema_path:
+                Path(schema_path).unlink(missing_ok=True)
 
         result.duration = time.time() - started
         result.events = events
@@ -360,30 +360,7 @@ class CodexCliAdapter(BaseAdapter):
             except (asyncio.CancelledError, Exception):
                 pass
         finally:
-            self._kill_group(proc, signal.SIGTERM)
-
-    @staticmethod
-    def _kill_group(proc, sig) -> None:
-        """Kill the whole process group so orphaned MCP servers do not survive."""
-        try:
-            os.killpg(os.getpgid(proc.pid), sig)
-        except Exception:
-            try:
-                proc.send_signal(sig)
-            except Exception:
-                pass
-
-    async def _terminate(self, proc) -> None:
-        self._kill_group(proc, signal.SIGINT)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=8)
-        except Exception:
-            self._kill_group(proc, signal.SIGKILL)
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:
-                pass
-        self._kill_group(proc, signal.SIGKILL)
+            cleanup_exited_group(proc)
 
     # ---------- control ----------
     async def cancel(self, turn_id: Optional[str] = None) -> bool:
@@ -391,7 +368,7 @@ class CodexCliAdapter(BaseAdapter):
         if not targets:
             return False
         for p in targets:
-            await self._terminate(p)
+            await terminate_client(p)
         return True
 
     async def get_status(self, turn_id: str) -> Dict[str, Any]:

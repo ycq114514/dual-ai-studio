@@ -61,6 +61,7 @@ async def _run_task(args, use_mock: bool = False) -> int:
                      max_iterations=args.max_iterations,
                      review_threshold=args.threshold,
                      timeout_minutes=args.timeout,
+                     max_turns=getattr(args, "max_turns", None),
                      agents=list(app.agents.keys()))
 
     q = BUS.subscribe()
@@ -130,7 +131,7 @@ def cmd_gui(args) -> int:
     except Exception as e:
         print(f"GUI unavailable: {e}", file=sys.stderr)
         return 2
-    return run_gui()
+    return run_gui(smoke=args.smoke)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -151,6 +152,7 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--max-iterations", type=int, default=3)
     r.add_argument("--threshold", type=int, default=80)
     r.add_argument("--timeout", type=int, default=60, help="minutes")
+    r.add_argument("--max-turns", type=int, help="maximum model calls")
     r.set_defaults(func=cmd_run)
 
     s = sub.add_parser("selftest", help="simulate a full workflow with mock agents")
@@ -175,6 +177,7 @@ def build_parser() -> argparse.ArgumentParser:
     rs.set_defaults(func=cmd_resume)
 
     g = sub.add_parser("gui", help="launch the desktop GUI")
+    g.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     g.set_defaults(func=cmd_gui)
     return p
 

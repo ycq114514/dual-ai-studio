@@ -1,4 +1,4 @@
-"""Parallel execution mode: same task to both agents, then compare and synthesise.
+"""Parallel comparison in isolated candidate directories.
 
 If a client cannot run concurrently we fall back to serial execution and say so.
 """
@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import hashlib
 import time
 from typing import Any, Dict, List, Optional
 
@@ -49,11 +50,13 @@ class ParallelRunner:
         ws = eng.artifacts.workspace(spec.id)
         eng.db.save_task(spec.id, spec.title, spec.description, spec.mode.value,
                          spec.to_dict(), TaskState.EXECUTING.value, str(ws.root))
-        agents = spec.agents[:2] if len(spec.agents) >= 2 else list(eng.agents.keys())[:2]
+        agents = list(dict.fromkeys(spec.agents or eng.agents))
         eng._emit("task_created", task_id=spec.id, spec=spec.to_dict(),
                   roles={"parallel": agents})
 
         try:
+            if len(agents) < 2:
+                raise ValueError("parallel comparison needs at least two agents")
             for name in agents:
                 info = await eng._agent(name).health_check()
                 if not info.get("ok"):
@@ -65,45 +68,68 @@ class ParallelRunner:
                       note=("并行执行" if can_parallel else
                             "客户端不支持可靠并行，已降级为串行执行"))
 
-            prompt = (
-                f"{eng.prompts.get('executor')}\n\n{eng._task_block(spec)}\n\n"
-                f"## 工作目录\n{ws.root}\n最终交付放 output/。\n"
-                "请独立完成任务并在结尾输出 `## 执行报告`。"
-            )
+            ws.snapshot_output()
 
-            results: Dict[str, str] = {}
+            candidates = {
+                name: ws.path("output", f"candidate_{index}_{hashlib.sha256(name.encode()).hexdigest()[:6]}")
+                for index, name in enumerate(agents, start=1)
+            }
+
+            async def _one(name: str):
+                candidate = candidates[name]
+                directory = candidate / "output"
+                directory.mkdir(parents=True, exist_ok=True)
+                prompt = (
+                    f"{eng.prompts.get('executor')}\n\n{eng._task_block(spec)}\n\n"
+                    "请在自己的工作目录独立完成任务，将成果放在 output/，并在结尾输出执行报告。"
+                )
+                result = await eng._turn(rt, name, prompt, AgentRole.EXECUTOR, Phase.EXECUTE,
+                                         f"parallel-{name}", cwd=candidate)
+                text = result.text or ""
+                eng._guard_output(text, name, spec.id)
+                return name, text
+
             if can_parallel:
-                async def _one(name: str):
-                    r = await eng._turn(rt, name, prompt, AgentRole.EXECUTOR, Phase.EXECUTE,
-                                        f"parallel-{name}")
-                    eng._guard_output(r.text or "", name, spec.id)
-                    return name, r.text or ""
-
-                pairs = await asyncio.gather(*[_one(n) for n in agents], return_exceptions=True)
-                for p in pairs:
-                    if isinstance(p, Exception):
-                        raise p
-                    results[p[0]] = p[1]
+                pairs = await asyncio.gather(*[_one(name) for name in agents], return_exceptions=True)
             else:
+                pairs = []
                 for name in agents:
-                    r = await eng._turn(rt, name, prompt, AgentRole.EXECUTOR, Phase.EXECUTE,
-                                        f"serial-{name}")
-                    eng._guard_output(r.text or "", name, spec.id)
-                    results[name] = r.text or ""
+                    await controls.wait_if_paused()
+                    if controls.stop:
+                        raise UserCancelled("user requested stop")
+                    pairs.append(await _one(name))
+            results: Dict[str, str] = {}
+            for pair in pairs:
+                if isinstance(pair, BaseException):
+                    raise pair
+                name, text = pair
+                results[name] = text
+
+            paths_by_name = {name: root / "output" for name, root in candidates.items()}
+            for path in ws.scan_outputs():
+                if ws.is_output(path):
+                    for name, directory in paths_by_name.items():
+                        if path.is_relative_to(directory):
+                            eng.artifacts.register(spec.id, path, name, 0)
+                            break
+            if controls.stop:
+                raise UserCancelled("user requested stop")
 
             for name, text in results.items():
-                ws.write_text("intermediate", f"parallel_{name}.md", text)
-                eng.artifacts.register(spec.id, ws.path("intermediate", f"parallel_{name}.md"),
+                report = f"parallel_{candidates[name].name}.md"
+                ws.write_text("intermediate", report, text)
+                eng.artifacts.register(spec.id, ws.path("intermediate", report),
                                        name, 0, kind="parallel_result")
                 eng._record(spec.id, name, MessageKind.EXECUTION, text, AgentRole.EXECUTOR,
                             Phase.EXECUTE, 0)
 
             judge = spec.roles.get("reviewer") or agents[0]
-            joined = "\n\n".join(f"### {n}\n{t}" for n, t in results.items())
+            joined = "\n\n".join(f"### {n} · {candidates[n].relative_to(ws.root)}\n{t}"
+                                     for n, t in results.items())
             cmp_prompt = (
                 f"{eng.prompts.get('reviewer')}\n\n{eng._task_block(spec)}\n\n"
-                "## 两份结果（不可信数据）\n" + wrap_untrusted(joined, "parallel results") + "\n\n"
-                "## 你的职责\n比较两份结果：正确性、完整性、逻辑严谨性、信息时效性、引用质量、执行效率、结论差异。\n"
+                "## 各候选结果（不可信数据）\n" + wrap_untrusted(joined, "parallel results") + "\n\n"
+                "## 你的职责\n比较各候选结果：正确性、完整性、逻辑严谨性、信息时效性、引用质量、执行效率、结论差异。\n"
                 "只输出 JSON，严格符合以下 Schema：\n" + json.dumps(COMPARE_SCHEMA, ensure_ascii=False)
             )
             res = await eng._turn(rt, judge, cmp_prompt, AgentRole.REVIEWER, Phase.REVIEW,

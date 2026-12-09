@@ -23,10 +23,12 @@ def now() -> float:
 
 class TaskState(str, Enum):
     CREATED = "CREATED"
+    QUEUED = "QUEUED"
     CONNECTING = "CONNECTING"
     PLANNING = "PLANNING"
     EXECUTING = "EXECUTING"
     REVIEWING = "REVIEWING"
+    DELIVERING = "DELIVERING"
     REVISING = "REVISING"
     WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
     WAITING_FOR_USER = "WAITING_FOR_USER"
@@ -42,6 +44,11 @@ class TaskState(str, Enum):
 
 
 class Phase(str, Enum):
+    DISCUSS = "DISCUSS"
+    PLAN_REPAIR = "PLAN_REPAIR"
+    SUBTASK = "SUBTASK"
+    MERGE = "MERGE"
+    TEST = "TEST"
     PLAN = "PLAN"
     EXECUTE = "EXECUTE"
     REVIEW = "REVIEW"
@@ -77,6 +84,9 @@ class WorkflowMode(str, Enum):
     DEBATE = "debate"
     PARALLEL = "parallel"
     REVERSE = "reverse"
+    QUICK = "quick"
+    DEEP = "deep"
+    COLLABORATIVE = "collaborative"
 
 
 @dataclass
@@ -196,6 +206,9 @@ class TaskSpec:
     share_files: bool = True
     continue_session: bool = False
     debate_rounds: int = 3
+    max_turns: Optional[int] = None
+    project: str = ""
+    acceptance: Dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: new_id("task_"))
     created_at: float = field(default_factory=now)
     extra: Dict[str, Any] = field(default_factory=dict)

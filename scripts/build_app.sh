@@ -1,17 +1,17 @@
 #!/bin/bash
-# 打包 Dual AI Studio 为 macOS .app（Apple Silicon）
+# 打包 Dual AI Studio 为当前 Mac 架构的原生 .app
 #
 # 用法：bash scripts/build_app.sh
 # 产物：dist/Dual AI Studio.app
 #
 # 说明：
 #   * 使用 PyInstaller（onedir + windowed）
-#   * 未做签名/公证：首次打开需「右键 → 打开」，或在
+#   * 提供本地临时签名，未做公证：首次打开需「右键 → 打开」，或在
 #     系统设置 → 隐私与安全性 中允许。本脚本不会关闭 Gatekeeper。
 set -e
 cd "$(dirname "$0")/.."
 
-PY=".venv/bin/python"
+PY="${DUAL_AI_BUILD_PYTHON:-.venv/bin/python}"
 if [ ! -x "$PY" ]; then
   echo "请先创建虚拟环境：python3 -m venv .venv && .venv/bin/pip install -r requirements.txt"
   exit 1
@@ -34,7 +34,8 @@ for OLD in "dist/Dual AI Studio.app" "dist/Dual AI Studio"; do
   fi
 done
 
-echo "==> 打包中…"
+VERSION="$("$PY" -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+echo "==> 打包 $VERSION"
 "$PY" -m PyInstaller \
   --noconfirm \
   --windowed \
@@ -49,8 +50,13 @@ echo "==> 打包中…"
 
 # 写入版本号（PyInstaller 默认 0.0.0）
 PLIST="dist/Dual AI Studio.app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString 0.1.0" "$PLIST" 2>/dev/null || true
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion 0.1.0" "$PLIST" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$PLIST"
+if ! /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$PLIST" 2>/dev/null; then
+  /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $VERSION" "$PLIST"
+fi
+
+# 修改 Info.plist 后重新做本地签名。
+/usr/bin/codesign --force --sign - "dist/Dual AI Studio.app"
 
 # 自检：提示词与配置必须被打包
 for d in prompts config; do
@@ -60,5 +66,5 @@ for d in prompts config; do
 done
 
 echo "==> 完成：dist/Dual AI Studio.app"
-echo "==> 首次运行请右键 → 打开（未签名/未公证）"
+echo "==> 首次运行请右键 → 打开（未公证）"
 echo "==> 如需辅助功能权限：系统设置 → 隐私与安全性 → 辅助功能 → 添加该 .app"

@@ -43,14 +43,26 @@ def resource_root() -> Path:
     return ROOT
 
 
-def data_root() -> Path:
-    """Writable location for db / workspaces / logs / editable prompts.
+def is_packaged() -> bool:
+    """Frozen builds and the Windows embeddable Python distribution."""
+    return is_frozen() or (sys.platform == "win32" and (ROOT / ".dual-ai-portable").is_file())
 
-    A packaged .app must NEVER write into its own bundle: that breaks code signing
-    and loses all data when the app is replaced or moved.
-    """
-    if is_frozen():
-        base = Path.home() / "Library" / "Application Support" / APP_NAME
+
+def installed_data_root(platform: str, home: Path, local_appdata: Optional[str] = None) -> Path:
+    if platform == "win32":
+        local = Path(local_appdata) if local_appdata else home / "AppData" / "Local"
+        return local / APP_NAME
+    if platform == "darwin":
+        return home / "Library" / "Application Support" / APP_NAME
+    return home / ".local" / "share" / APP_NAME
+
+
+def data_root() -> Path:
+    """Keep user files separate from desktop binaries so upgrades keep their data."""
+    if override := os.environ.get("DUAL_AI_STUDIO_DATA_DIR"):
+        base = Path(override).expanduser().resolve()
+    elif is_packaged():
+        base = installed_data_root(sys.platform, Path.home(), os.environ.get("LOCALAPPDATA"))
     else:
         base = ROOT
     ensure_dir(base)
@@ -110,10 +122,10 @@ class AppContext:
 def build_agents(agents_cfg: Dict[str, Any], only: Optional[list] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for name, cfg in (agents_cfg.get("agents") or {}).items():
-        if only and name not in only:
+        if (only and name not in only) or not (cfg or {}).get("enabled", True):
             continue
         cfg = dict(cfg or {})
-        cfg.setdefault("name", name)
+        cfg["name"] = name
         try:
             out[name] = create_agent(cfg.get("type", name), cfg)
         except Exception as e:  # keep booting even if one agent is misconfigured
@@ -131,7 +143,7 @@ def build_app(settings_path: str = "config/settings.yaml",
     dat_root = data_root()
     def config_file(path: str) -> Path:
         bundled = res_root / path
-        if not is_frozen() or Path(path).is_absolute():
+        if Path(path).is_absolute() or dat_root == res_root:
             return bundled
         local = dat_root / Path(path).name
         if not local.exists() and bundled.exists():

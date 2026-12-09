@@ -1,0 +1,48 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, artifact: windows-x64 }
+          - { os: macos-15, artifact: macos-apple-silicon }
+          - { os: macos-15-intel, artifact: macos-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m pytest -q
+      - name: Build and launch Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -Smoke
+      - name: Build and launch Mac app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python -m venv --system-site-packages .venv
+          bash scripts/build_app.sh
+          DUAL_AI_STUDIO_DATA_DIR="$(mktemp -d)" 'dist/Dual AI Studio.app/Contents/MacOS/Dual AI Studio' gui --smoke
+          ditto -c -k --keepParent 'dist/Dual AI Studio.app' "dist/Dual-AI-Studio-macOS-$(uname -m).zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dual-ai-studio-${{ matrix.artifact }}
+          path: dist/*.zip
+          if-no-files-found: error

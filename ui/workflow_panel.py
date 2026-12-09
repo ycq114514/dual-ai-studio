@@ -7,8 +7,9 @@ from PySide6 import QtCore, QtWidgets
 
 from ui.i18n import tr
 
-PHASES = ["PLAN", "EXECUTE", "REVIEW", "REVISE", "VERIFY", "DELIVER"]
+PHASES = ["DISCUSS", "PLAN", "SUBTASK", "MERGE", "EXECUTE", "TEST", "REVIEW", "REVISE", "VERIFY", "DELIVER"]
 LABELS = {
+    "DISCUSS": "phase_discuss", "SUBTASK": "phase_subtask", "MERGE": "phase_merge", "TEST": "phase_test",
     "PLAN": "phase_plan", "EXECUTE": "phase_execute", "REVIEW": "phase_review",
     "REVISE": "phase_revise", "VERIFY": "verify", "DELIVER": "phase_deliver",
 }
@@ -36,7 +37,7 @@ class WorkflowPanel(QtWidgets.QWidget):
         for i, p in enumerate(PHASES):
             box = QtWidgets.QFrame()
             box.setObjectName("phaseCard")
-            box.setMinimumHeight(96)
+            box.setMinimumHeight(76)
             v = QtWidgets.QVBoxLayout(box)
             lab = QtWidgets.QLabel(tr(LABELS[p]))
             lab.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -50,6 +51,7 @@ class WorkflowPanel(QtWidgets.QWidget):
             self.chips[p] = box
             self.labels[p] = lab
             self.details[p] = det
+        self.grid = grid
         layout.addLayout(grid)
         activity_label = QtWidgets.QLabel(tr("workflow_activity"))
         activity_label.setObjectName("sectionTitle")
@@ -58,8 +60,19 @@ class WorkflowPanel(QtWidgets.QWidget):
         self.activity.setReadOnly(True)
         self.activity.setMaximumBlockCount(100)
         layout.addWidget(self.activity, 1)
+        self.configure(False, False)
         self.set_result(tr("no_task"))
         self.refresh()
+
+    def configure(self, collaborative, tests):
+        hidden = ({"EXECUTE"} if collaborative else {"DISCUSS", "SUBTASK", "MERGE"})
+        if not tests:
+            hidden.add("TEST")
+        visible = [phase for phase in PHASES if phase not in hidden]
+        for phase, widget in self.chips.items():
+            widget.setVisible(phase in visible)
+        for index, phase in enumerate(visible):
+            self.grid.addWidget(self.chips[phase], index // 3, index % 3)
 
     def reset(self) -> None:
         for p in PHASES:

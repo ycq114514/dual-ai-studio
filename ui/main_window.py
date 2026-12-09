@@ -13,13 +13,17 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from core.config import AppContext, build_agents, build_app, make_spec
 from core.events import BUS
-from core.types import TaskSpec, WorkflowMode
+from core.errors import DualAIError
+from orchestrator.collaboration import pending_conflicts
+from core.types import AgentRole, TaskSpec, WorkflowMode
+from ui.agent_profiles import agent_label
 from ui import theme as theme_mod
 from ui.artifact_panel import ArtifactPanel, LogPanel
 from ui.chat_panel import ChatPanel
 from ui.i18n import set_language, tr
 from ui.settings_panel import SettingsDialog
 from ui.workflow_panel import WorkflowPanel
+from ui.workspace_controls import edit_acceptance, edit_project_notes, resolve_file_conflicts
 
 
 class LoopThread(QtCore.QThread):
@@ -80,6 +84,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.task_state: str = "CREATED"
         self.attachments: List[str] = []
         self._running = False
+        self._queue_running = False
+        self._acceptance = {}
         self._closing = False
         self._health_generation = 0
 
@@ -123,14 +129,12 @@ class MainWindow(QtWidgets.QMainWindow):
         title.setObjectName("windowTitle")
         top.addWidget(title)
         top.addStretch(1)
-        self.agent_chips: Dict[str, QtWidgets.QLabel] = {}
-        for key in ("chatgpt", "workbuddy"):
-            lab = QtWidgets.QLabel(f"● {tr(key)}: {tr('checking')}")
-            lab.setStyleSheet("padding:4px 10px;border-radius:10px;")
-            self.agent_chips[key] = lab
-            top.addWidget(lab)
-        top.addStretch(1)
-        self.btn_refresh = QtWidgets.QPushButton(tr("test_connection"))
+        self.agent_health = QtWidgets.QComboBox()
+        self.agent_health.setMinimumContentsLength(22)
+        self.agent_health.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        top.addWidget(self.agent_health)
+        self.btn_refresh = QtWidgets.QPushButton(tr("model_test"))
         self.btn_refresh.clicked.connect(lambda: self.refresh_health(deep=True))
         self.btn_settings = QtWidgets.QPushButton(tr("settings"))
         self.btn_settings.clicked.connect(self.open_settings)
@@ -164,20 +168,52 @@ class MainWindow(QtWidgets.QMainWindow):
         form = QtWidgets.QFormLayout()
         self.mode = QtWidgets.QComboBox()
         for m, label in (("plan_execute_review", tr("mode_plan")),
+                         ("quick", tr("mode_quick")),
+                         ("deep", tr("mode_deep")),
+                         ("collaborative", tr("mode_collaborative")),
                          ("reverse", tr("mode_reverse")),
                          ("debate", tr("mode_debate")),
                          ("parallel", tr("mode_parallel"))):
             self.mode.addItem(label, m)
         form.addRow(tr("mode"), self.mode)
+        project_row = QtWidgets.QHBoxLayout()
+        self.project = QtWidgets.QComboBox()
+        self.project.setEditable(True)
+        self.project.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.project.lineEdit().setMaxLength(100)
+        self.project.lineEdit().setPlaceholderText(tr("project_optional"))
+        self.project.addItems(self.manager.projects.names())
+        self.project.setCurrentIndex(-1)
+        self.project.setMinimumWidth(128)
+        project_row.addWidget(self.project, 1)
+        notes = QtWidgets.QPushButton(tr("project_memory"))
+        notes.clicked.connect(self._edit_project)
+        project_row.addWidget(notes)
+        form.addRow(tr("project"), project_row)
+        self.acceptance_btn = QtWidgets.QPushButton(tr("acceptance_options"))
+        self.acceptance_btn.clicked.connect(self._edit_acceptance)
+        form.addRow(tr("acceptance"), self.acceptance_btn)
 
-        agents_row = QtWidgets.QHBoxLayout()
-        self.cb_chatgpt = QtWidgets.QCheckBox(tr("chatgpt"))
-        self.cb_chatgpt.setChecked(True)
-        self.cb_workbuddy = QtWidgets.QCheckBox(tr("workbuddy"))
-        self.cb_workbuddy.setChecked(True)
-        agents_row.addWidget(self.cb_chatgpt)
-        agents_row.addWidget(self.cb_workbuddy)
-        form.addRow(tr("agents"), agents_row)
+        self.agent_list = QtWidgets.QListWidget()
+        self.agent_list.setMaximumHeight(94)
+        self.agent_list.itemChanged.connect(self._refresh_roles)
+        form.addRow(tr("agents"), self.agent_list)
+        self.role_pickers = {}
+        roles_group = QtWidgets.QWidget()
+        roles_layout = QtWidgets.QFormLayout(roles_group)
+        roles_layout.setContentsMargins(0, 0, 0, 0)
+        for role in AgentRole:
+            picker = QtWidgets.QComboBox()
+            self.role_pickers[role] = picker
+            roles_layout.addRow(tr(f"role_{role.value}"), picker)
+        self.role_group = QtWidgets.QGroupBox(tr("role_assignment"))
+        roles_box = QtWidgets.QVBoxLayout(self.role_group)
+        roles_box.addWidget(roles_group)
+        self.role_group.setCheckable(True)
+        self.role_group.setChecked(False)
+        roles_group.setVisible(False)
+        self.role_group.toggled.connect(roles_group.setVisible)
+        form.addRow(self.role_group)
 
         self.max_iter = QtWidgets.QSpinBox()
         self.max_iter.setRange(1, 20)
@@ -192,8 +228,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timeout = QtWidgets.QSpinBox()
         self.timeout.setRange(1, 600)
         self.timeout.setValue(60)
-        self._use_task_defaults()
         form.addRow(tr("timeout"), self.timeout)
+        self.max_turns = QtWidgets.QSpinBox()
+        self.max_turns.setRange(1, 1000)
+        form.addRow(tr("max_turns"), self.max_turns)
+        self._use_task_defaults()
 
         self.attach_list = QtWidgets.QListWidget()
         self.attach_list.setMaximumHeight(90)
@@ -211,6 +250,8 @@ class MainWindow(QtWidgets.QMainWindow):
             lambda on: self.lbl_warn.setText(tr("warn_paid") if on else ""))
         self.lbl_warn = QtWidgets.QLabel("")
         self.lbl_warn.setStyleSheet("color:#d97706;")
+        self.approve_delivery = QtWidgets.QCheckBox(tr("approve_delivery"))
+        form.addRow("", self.approve_delivery)
         form.addRow("", self.cb_approval)
         form.addRow("", self.cb_paid)
         form.addRow("", self.lbl_warn)
@@ -219,21 +260,88 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_start = QtWidgets.QPushButton(tr("start"))
         self.btn_start.setObjectName("primary")
         self.btn_start.clicked.connect(self.start_task)
-        v.addWidget(self.btn_start)
+        actions = QtWidgets.QHBoxLayout()
+        actions.addWidget(self.btn_start)
+        enqueue = QtWidgets.QPushButton(tr("enqueue"))
+        enqueue.clicked.connect(self._enqueue)
+        actions.addWidget(enqueue)
+        v.addLayout(actions)
         v.addStretch(1)
-        return w
+        self._reload_agents()
+        self.mode.currentIndexChanged.connect(self._mode_changed)
+        self._mode_changed()
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(w)
+        return scroll
+
+    def _mode_changed(self):
+        mode = self.mode.currentData()
+        self.role_group.setEnabled(mode not in {"debate", "parallel"})
+        self.approve_delivery.setEnabled(mode not in {"debate", "parallel"})
+        self.threshold.setEnabled(mode != "quick")
+        self.acceptance_btn.setEnabled(mode not in {"debate", "parallel"})
+
+    def _agent_name(self, name):
+        return agent_label(name, self.ctx.agents_cfg.get("agents") or {})
+
+    def _reload_agents(self):
+        previous = set(self._selected_agents())
+        first = self.agent_list.count() == 0
+        self.agent_health.clear()
+        self.agent_list.blockSignals(True)
+        self.agent_list.clear()
+        for name, agent in self.ctx.agents.items():
+            if agent.adapter.name == "mock":
+                continue
+            item = QtWidgets.QListWidgetItem(self._agent_name(name))
+            item.setToolTip(name)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, name)
+            item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+            enabled = name in previous or (first and name in {"chatgpt", "workbuddy"})
+            item.setCheckState(QtCore.Qt.CheckState.Checked if enabled else QtCore.Qt.CheckState.Unchecked)
+            self.agent_list.addItem(item)
+            self.agent_health.addItem(self._agent_name(name), name)
+        self.agent_list.blockSignals(False)
+        self._refresh_roles()
+
+    def _selected_agents(self):
+        return [item.data(QtCore.Qt.ItemDataRole.UserRole)
+                for i in range(self.agent_list.count())
+                if (item := self.agent_list.item(i)).checkState() == QtCore.Qt.CheckState.Checked]
+
+    def _refresh_roles(self):
+        for picker in self.role_pickers.values():
+            current = picker.currentData()
+            picker.clear()
+            picker.addItem(tr("role_auto"), None)
+            for name in self._selected_agents():
+                picker.addItem(self._agent_name(name), name)
+            picker.setCurrentIndex(max(0, picker.findData(current)))
+
+    def _chat_for(self, name):
+        if name not in self.chat_panels:
+            panel = ChatPanel(name, self._agent_name(name), self._theme_mode())
+            self.chat_panels[name] = panel
+            self.chat_tabs.addTab(panel, self._agent_name(name))
+        return self.chat_panels[name]
+
+    def _reset_chats(self, names=()):
+        self.chat_tabs.clear()
+        for panel in self.chat_panels.values():
+            panel.deleteLater()
+        self.chat_panels.clear()
+        for name in names:
+            self._chat_for(name)
 
     def _build_tabs(self) -> QtWidgets.QWidget:
         self.tabs = QtWidgets.QTabWidget()
 
         chat = QtWidgets.QWidget()
         cv = QtWidgets.QVBoxLayout(chat)
-        split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
-        self.chat_left = ChatPanel("chatgpt", tr("chatgpt"), self._theme_mode())
-        self.chat_right = ChatPanel("workbuddy", tr("workbuddy"), self._theme_mode())
-        split.addWidget(self.chat_left)
-        split.addWidget(self.chat_right)
-        cv.addWidget(split, 1)
+        self.chat_tabs = QtWidgets.QTabWidget()
+        self.chat_panels = {}
+        cv.addWidget(self.chat_tabs, 1)
         manual_row = QtWidgets.QHBoxLayout()
         self.manual_input = QtWidgets.QLineEdit()
         self.manual_input.setPlaceholderText(tr("manual_ph"))
@@ -247,10 +355,33 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tabs.addTab(chat, tr("tab_chat"))
 
         self.artifacts = ArtifactPanel()
+        self.artifacts.file_restored.connect(self._file_restored)
         self.tabs.addTab(self.artifacts, tr("tab_artifacts"))
 
         self.logs = LogPanel()
         self.tabs.addTab(self.logs, tr("tab_logs"))
+
+        self.queue_panel = QtWidgets.QWidget()
+        queue_layout = QtWidgets.QVBoxLayout(self.queue_panel)
+        self.queue_table = QtWidgets.QTableWidget(0, 3)
+        self.queue_table.setHorizontalHeaderLabels([tr("task_desc"), tr("project"), tr("mode")])
+        self.queue_table.horizontalHeader().setSectionResizeMode(
+            0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.queue_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.queue_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.queue_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        queue_layout.addWidget(self.queue_table)
+        queue_actions = QtWidgets.QHBoxLayout()
+        self.queue_toggle = QtWidgets.QPushButton(tr("run_queue"))
+        self.queue_toggle.clicked.connect(self._toggle_queue)
+        queue_actions.addWidget(self.queue_toggle)
+        cancel = QtWidgets.QPushButton(tr("cancel_queued"))
+        cancel.clicked.connect(self._cancel_queued)
+        queue_actions.addWidget(cancel)
+        queue_actions.addStretch(1)
+        queue_layout.addLayout(queue_actions)
+        self.tabs.addTab(self.queue_panel, tr("tab_queue"))
+        self._reload_queue()
 
         hist = QtWidgets.QWidget()
         hv = QtWidgets.QVBoxLayout(hist)
@@ -263,7 +394,18 @@ class MainWindow(QtWidgets.QMainWindow):
         hv.addWidget(self.history_table)
         btn = QtWidgets.QPushButton(tr("refresh"))
         btn.clicked.connect(self.reload_history)
-        hv.addWidget(btn)
+        history_actions = QtWidgets.QHBoxLayout()
+        history_actions.addWidget(btn)
+        self.btn_resume_history = QtWidgets.QPushButton(tr("resume_history"))
+        self.btn_resume_history.clicked.connect(self._resume_history)
+        self.btn_resume_history.setEnabled(False)
+        self.history_table.itemSelectionChanged.connect(self._update_resume_history)
+        history_actions.addWidget(self.btn_resume_history)
+        self.btn_conflicts = QtWidgets.QPushButton(tr("merge_conflicts"))
+        self.btn_conflicts.clicked.connect(self._resolve_conflicts)
+        self.btn_conflicts.setEnabled(False)
+        history_actions.addWidget(self.btn_conflicts)
+        hv.addLayout(history_actions)
         self.tabs.addTab(hist, tr("tab_history"))
         self.reload_history()
         return self.tabs
@@ -316,10 +458,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _apply_theme(self) -> None:
         theme_mod.apply(QtWidgets.QApplication.instance(), self._theme_mode())
-        self.chat_left.theme_mode = self._theme_mode()
-        self.chat_right.theme_mode = self._theme_mode()
-        self.chat_left.render()
-        self.chat_right.render()
+        for panel in self.chat_panels.values():
+            panel.theme_mode = self._theme_mode()
+            panel.render()
 
     def _set_controls_enabled(self, on: bool) -> None:
         for b in (self.btn_pause, self.btn_resume, self.btn_stop, self.btn_rerun, self.btn_skip,
@@ -332,6 +473,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_refresh.setEnabled(not on)
         self.btn_manual.setEnabled(on)
         self.manual_input.setEnabled(on)
+        self.artifacts.set_restore_enabled(not on)
+        self._update_resume_history()
+
 
     # ------------------------------------------------------------------ health
     def refresh_health(self, deep: bool = False) -> None:
@@ -347,16 +491,19 @@ class MainWindow(QtWidgets.QMainWindow):
                 info = {"ok": False, "detail": str(exc)}
             self.bridge.health_finished.emit(name, generation, info)
 
-        for name, lab in self.agent_chips.items():
+        names = self._selected_agents() if deep else list(self.ctx.agents)
+        if deep and not names and self.agent_health.currentData():
+            names = [self.agent_health.currentData()]
+        for name in names:
+            index = self.agent_health.findData(name)
             agent = self.ctx.agents.get(name)
-            if agent is None:
-                self._show_health(name, generation, {"ok": False, "detail": tr("client_not_configured")})
-                continue
-            lab.setText(f"{tr(name)} · {tr('checking')}")
-            asyncio.run_coroutine_threadsafe(check(name, agent), self.loop_thread.loop)
+            if index >= 0 and agent is not None:
+                self.agent_health.setItemText(index, f"{self._agent_name(name)} · {tr('checking')}")
+                asyncio.run_coroutine_threadsafe(check(name, agent), self.loop_thread.loop)
 
     def _show_health(self, name: str, generation: int, info: Dict[str, Any]) -> None:
-        if generation != self._health_generation or self._closing:
+        index = self.agent_health.findData(name)
+        if generation != self._health_generation or self._closing or index < 0:
             return
         state, color = "disconnected", "#dc2626"
         if info.get("ok"):
@@ -364,13 +511,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 state, color = "connection_unverified", "#b45309"
             else:
                 state, color = "connected", "#16803b"
-        lab = self.agent_chips[name]
-        lab.setText(f"{tr(name)} · {tr(state)}")
         detail = str(info.get("detail", ""))
-        lab.setToolTip(detail)
-        lab.setStyleSheet(f"color:{color};padding:4px 8px;")
+        self.agent_health.setItemText(index, f"{self._agent_name(name)} · {tr(state)}")
+        self.agent_health.setItemData(index, detail, QtCore.Qt.ItemDataRole.ToolTipRole)
+        self.agent_health.setItemData(index, QtGui.QColor(color), QtCore.Qt.ItemDataRole.ForegroundRole)
         if detail:
-            self.logs.append(f"[{tr(name)}] {detail}")
+            self.logs.append(f"[{self._agent_name(name)}] {detail}")
 
     # ------------------------------------------------------------------ actions
     def _use_task_defaults(self) -> None:
@@ -381,6 +527,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.max_iter.setValue(int(defaults.get("max_iterations", 3)))
         self.threshold.setValue(int(defaults.get("review_threshold", 80)))
         self.timeout.setValue(int(defaults.get("timeout_minutes", 60)))
+        self.max_turns.setValue(int((self.ctx.settings.get("budget") or {}).get("max_turns", 60)))
 
     def add_attachment(self) -> None:
         files, _ = QtWidgets.QFileDialog.getOpenFileNames(self, tr("add_file"))
@@ -388,16 +535,92 @@ class MainWindow(QtWidgets.QMainWindow):
             self.attachments.append(f)
             self.attach_list.addItem(f)
 
+    def _edit_project(self):
+        name = self.project.currentText().strip()
+        if not name:
+            QtWidgets.QMessageBox.warning(self, tr("project_memory"), tr("project_required"))
+            return
+        if edit_project_notes(self, self.manager.projects, name):
+            self._reload_projects()
+
+    def _reload_projects(self):
+        current = self.project.currentText()
+        self.project.clear()
+        self.project.addItems(self.manager.projects.names())
+        self.project.setEditText(current)
+
+    def _edit_acceptance(self):
+        self._acceptance = edit_acceptance(self, self._acceptance)
+        self.acceptance_btn.setText(
+            tr("acceptance_options") + (" ✓" if self._acceptance else ""))
+
+    def _reload_queue(self):
+        rows = self.ctx.db.queued_tasks()
+        self.queue_table.setRowCount(0)
+        for row in rows:
+            spec = self.manager.spec_from_row(row)
+            index = self.queue_table.rowCount()
+            self.queue_table.insertRow(index)
+            label = self.mode.itemText(self.mode.findData(spec.mode.value))
+            for column, value in enumerate((spec.title, spec.project, label)):
+                item = QtWidgets.QTableWidgetItem(value)
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, spec.id)
+                self.queue_table.setItem(index, column, item)
+        self.queue_toggle.setText(tr("pause_queue" if self._queue_running else "run_queue"))
+        self.queue_toggle.setEnabled(bool(rows) or self._queue_running)
+
+    def _enqueue(self):
+        spec = self._validated_spec()
+        if spec is None:
+            return
+        try:
+            self.manager.enqueue(spec)
+        except (OSError, ValueError, DualAIError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("tab_queue"), str(exc))
+            return
+        self._reload_queue()
+        self.reload_history()
+        self.desc.clear()
+        self.attach_list.clear()
+        self.attachments.clear()
+        self.tabs.setCurrentWidget(self.queue_panel)
+        self._advance_queue()
+
+    def _toggle_queue(self):
+        self._queue_running = not self._queue_running
+        self._reload_queue()
+        self._advance_queue()
+
+    def _advance_queue(self):
+        if not self._queue_running or self._running or self._closing:
+            return
+        spec = self.manager.claim_next()
+        if spec is None:
+            self._queue_running = False
+        else:
+            self._run_task(spec, resume=False)
+        self._reload_queue()
+
+    def _cancel_queued(self):
+        item = self.queue_table.currentItem()
+        if item:
+            self.ctx.db.cancel_queued_task(item.data(QtCore.Qt.ItemDataRole.UserRole))
+            self._reload_queue()
+            self.reload_history()
+
     def _spec(self) -> TaskSpec:
-        agents = []
-        if self.cb_chatgpt.isChecked():
-            agents.append("chatgpt")
-        if self.cb_workbuddy.isChecked():
-            agents.append("workbuddy")
+        agents = self._selected_agents()
+        custom_roles = self.role_group.isChecked() and self.role_group.isEnabled()
+        roles = {role.value: picker.currentData() for role, picker in self.role_pickers.items()
+                 if custom_roles and picker.currentData()}
         desc = self.desc.toPlainText().strip()
         spec = make_spec(desc or "（未填写任务）", self.ctx.settings,
                          mode=self.mode.currentData(),
-                         agents=agents or ["chatgpt", "workbuddy"],
+                         agents=agents, roles=roles, max_turns=self.max_turns.value(),
+                         project=self.project.currentText().strip(),
+                         acceptance=dict(self._acceptance) if self.acceptance_btn.isEnabled() else {},
+                         extra={"approve_delivery": self.approve_delivery.isEnabled()
+                                and self.approve_delivery.isChecked()},
                          max_iterations=self.max_iter.value(),
                          review_threshold=self.threshold.value(),
                          timeout_minutes=self.timeout.value(),
@@ -407,16 +630,21 @@ class MainWindow(QtWidgets.QMainWindow):
         return spec
 
     def start_task(self) -> None:
-        if self._running:
-            return
+        if not self._running and (spec := self._validated_spec()) is not None:
+            self._run_task(spec, resume=False)
+
+    def _validated_spec(self):
         if not self.desc.toPlainText().strip():
             QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("task_required"))
             return
-        if not (self.cb_chatgpt.isChecked() or self.cb_workbuddy.isChecked()):
+        if not self._selected_agents():
             QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("agent_required"))
             return
         spec = self._spec()
-        if spec.mode in {WorkflowMode.PARALLEL, WorkflowMode.DEBATE} and len(spec.agents) < 2:
+        if spec.mode == WorkflowMode.DEBATE and len(spec.agents) != 2:
+            QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("exactly_two_agents"))
+            return
+        if spec.mode in {WorkflowMode.PARALLEL, WorkflowMode.COLLABORATIVE} and len(spec.agents) < 2:
             QtWidgets.QMessageBox.warning(self, tr("app_title"), tr("two_agents_required"))
             return
         missing = [tr(name) for name in spec.agents if name not in self.ctx.agents]
@@ -424,10 +652,14 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(
                 self, tr("app_title"), f"{tr('client_not_configured')} · {', '.join(missing)}")
             return
-        self.chat_left.clear()
-        self.chat_right.clear()
-        self.workflow.reset()
-        self.logs.view.clear()
+        return spec
+
+    def _run_task(self, spec, resume):
+        if not resume:
+            self._reset_chats(spec.agents)
+            self.workflow.reset()
+            self.logs.view.clear()
+        self.workflow.configure(spec.mode == WorkflowMode.COLLABORATIVE, bool(spec.acceptance))
         self.started_at = time.time()
         self.task_id = spec.id
         self.task_state = "CREATED"
@@ -442,7 +674,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_export.setEnabled(False)
 
         async def run_task():
-            _, task = await self.manager.start(spec)
+            if resume:
+                _, task = await self.manager.resume_task(spec.id)
+            else:
+                _, task = await self.manager.start(spec)
             return await task
 
         fut = asyncio.run_coroutine_threadsafe(run_task(), self.loop_thread.loop)
@@ -463,6 +698,9 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self.task_state = "FAILED"
             error = str(exc)
+            row = self.ctx.db.get_task(task_id)
+            if row and row["state"] == "CREATED":
+                self.ctx.db.update_task(task_id, state="FAILED", last_error=error, finished_at=time.time())
         label = self._state_label(self.task_state)
         self.lbl_state.setText(label)
         self.workflow.set_result(label, error)
@@ -473,11 +711,15 @@ class MainWindow(QtWidgets.QMainWindow):
             self.artifacts.set_workspace(str(self.ctx.artifacts.workspace(task_id).root))
             self.artifacts.set_rows(self.ctx.db.list_artifacts(task_id))
         self.reload_history()
+        self._reload_projects()
+        if self._queue_running:
+            QtCore.QTimer.singleShot(0, self._advance_queue)
 
     @staticmethod
     def _state_label(state: str) -> str:
-        key = {"COMPLETED": "status_done", "FAILED": "status_failed", "CANCELLED": "status_cancelled",
-               "WAITING_FOR_USER": "status_waiting", "PAUSED": "status_paused"}.get(state)
+        key = {"QUEUED": "queued", "COMPLETED": "status_done", "FAILED": "status_failed", "CANCELLED": "status_cancelled",
+               "WAITING_FOR_USER": "status_waiting", "WAITING_FOR_APPROVAL": "status_waiting",
+               "PAUSED": "status_paused"}.get(state)
         return tr(key) if key else tr("status_running")
 
     def _control(self, what: str) -> None:
@@ -557,6 +799,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.manager.agents = self.ctx.agents
             self.manager.settings.update(self.ctx.settings)
             self._wire_approval_and_manual()
+            self._reload_agents()
             self._use_task_defaults()
             defaults = self.ctx.settings.get("defaults", {})
             self.cb_approval.setChecked(bool(defaults.get("require_human_approval")))
@@ -576,6 +819,57 @@ class MainWindow(QtWidgets.QMainWindow):
                                    str(r.get("last_score") or ""), r.get("title", "")]):
                 self.history_table.setItem(i, c, QtWidgets.QTableWidgetItem(v))
 
+    def _file_restored(self, path, backup):
+        if self.task_id:
+            for artifact in self.ctx.db.list_artifacts(self.task_id):
+                if artifact["path"] == path:
+                    self.ctx.artifacts.mark_review(artifact["id"], "rolled_back")
+            self.artifacts.set_rows(self.ctx.db.list_artifacts(self.task_id))
+            self.workflow.add_activity(f"{tr('restore_saved')} {backup}")
+
+    def _selected_history(self):
+        item = self.history_table.currentItem()
+        if item is not None and (key := self.history_table.item(item.row(), 0)) is not None:
+            return self.ctx.db.get_task(key.text())
+        return None
+
+    def _update_resume_history(self):
+        row = self._selected_history()
+        self.btn_resume_history.setEnabled(bool(
+            not self._running and row and row["state"] not in {"COMPLETED", "CANCELLED", "QUEUED"}
+            and row["mode"] not in {"debate", "parallel"}))
+        self.btn_conflicts.setEnabled(bool(
+            not self._running and row and row["state"] == "WAITING_FOR_USER"
+            and row["mode"] == WorkflowMode.COLLABORATIVE.value
+            and self._task_conflicts(row)))
+
+    def _task_conflicts(self, row):
+        try:
+            ws = self.ctx.artifacts.workspace(row["id"])
+            return pending_conflicts(ws, int(row.get("iteration") or 0))
+        except (OSError, ValueError, DualAIError):
+            return {}
+
+    def _resolve_conflicts(self):
+        row = self._selected_history()
+        if self._running or not row or not (conflicts := self._task_conflicts(row)):
+            return
+        ws = self.ctx.artifacts.workspace(row["id"])
+        if resolve_file_conflicts(self, ws, int(row.get("iteration") or 0), conflicts, self._agent_name):
+            self._resume_history()
+
+    def _resume_history(self):
+        row = self._selected_history()
+        if not row or self._running:
+            return
+        try:
+            spec = self.manager.spec_from_row(row)
+        except (ValueError, TypeError) as exc:
+            QtWidgets.QMessageBox.warning(self, tr("resume_history"), str(exc))
+            return
+        self._load_history_task()
+        self._run_task(spec, resume=True)
+
     def _load_history_task(self) -> None:
         if self._running:
             return
@@ -584,10 +878,10 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         tid = self.history_table.item(item.row(), 0).text()
         detail = self.manager.detail(tid)
-        self.chat_left.clear()
-        self.chat_right.clear()
+        spec = self.manager.spec_from_row(detail["task"])
+        self._reset_chats(spec.agents)
         for m in detail["messages"]:
-            panel = self.chat_left if m.get("agent") == "chatgpt" else self.chat_right
+            panel = self._chat_for(m.get("agent") or "system")
             panel.add_message({
                 "id": m.get("id"), "agent": m.get("agent"), "kind": m.get("kind"),
                 "phase": m.get("phase"), "iteration": m.get("iteration", 0),
@@ -597,6 +891,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.artifacts.set_workspace(str(self.ctx.artifacts.workspace(tid).root))
         self.task_id = tid
         self.workflow.reset()
+        self.workflow.configure(spec.mode == WorkflowMode.COLLABORATIVE, bool(spec.acceptance))
         for step in detail["steps"]:
             status = {"done": "done", "failed": "failed", "uncertain": "failed"}.get(step["state"], "idle")
             self.workflow.set_phase(step["phase"], status, step.get("duration"),
@@ -619,14 +914,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.task_id = evt.get("task_id")
             ws = self.ctx.artifacts.workspace(self.task_id)
             self.artifacts.set_workspace(str(ws.root))
-            self.artifacts.set_rows([])
+            self.artifacts.set_rows(self.ctx.db.list_artifacts(self.task_id))
             self.logs.append(f"[task] {self.task_id} roles={evt.get('roles')}")
         elif t == "task_state":
             self.task_state = evt.get("state", "")
             self.lbl_state.setText(self._state_label(self.task_state))
         elif t == "phase_start":
             phase, agent = evt.get("phase", ""), evt.get("agent", "")
-            label = f"{self.workflow.phase_label(phase)} · {tr(agent)}"
+            label = f"{self.workflow.phase_label(phase)} · {self._agent_name(agent)}"
             self.lbl_phase.setText(label)
             self.workflow.set_phase(phase, "running", agent=agent)
             self.workflow.add_activity(f"{time.strftime('%H:%M:%S')}  {label}")
@@ -636,9 +931,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.workflow.set_phase(evt.get("phase", ""), "done" if ok else "failed",
                                     duration=evt.get("duration"),
                                     error=None if ok else str(evt.get("error", ""))[:60])
+            usage = evt.get("usage") or {}
+            if usage:
+                self.logs.append(f"[{evt.get('agent')}] {usage}")
         elif t == "message":
             msg = evt.get("message", {})
-            panel = self.chat_left if msg.get("agent") == "chatgpt" else self.chat_right
+            panel = self._chat_for(msg.get("agent") or "system")
             panel.add_message(msg)
         elif t == "artifact":
             rows = self.manager.detail(evt["task_id"])["artifacts"]
@@ -653,10 +951,14 @@ class MainWindow(QtWidgets.QMainWindow):
         elif t == "decision":
             self.logs.append(f"[decision] {evt.get('outcome')} — {evt.get('reason')}")
             self.workflow.add_activity(str(evt.get("reason", "")))
+        elif t == "merge_conflict":
+            self.workflow.set_phase("MERGE", "failed", error="、".join(evt.get("paths", [])))
+            self.workflow.add_activity(tr("merge_conflicts") + " · " + "、".join(evt.get("paths", [])))
         elif t == "verification":
             outcome = "done" if evt.get("verified") else "failed"
             self.workflow.set_phase("VERIFY", outcome, error=evt.get("note"))
-            self.workflow.add_activity(f"{tr('verify')} · {tr(f'phase_status_{outcome}')}")
+            kind = tr("verify") if evt.get("independent", True) else tr("self_check")
+            self.workflow.add_activity(f"{kind} · {tr(f'phase_status_{outcome}')}")
             self.logs.append(f"[verify] verified={evt.get('verified')} {evt.get('note','')}")
         elif t == "injection_blocked":
             self.logs.append(f"[security] {tr('injection_blocked')}: {evt.get('patterns')}")
@@ -664,6 +966,9 @@ class MainWindow(QtWidgets.QMainWindow):
         elif t == "retry":
             self.logs.append(f"[retry] {evt.get('agent')} #{evt.get('attempt')} "
                              f"in {evt.get('delay')}s — {evt.get('error','')[:80]}")
+        elif t == "phase_restored":
+            self.workflow.set_phase(evt.get("phase", ""), "done")
+            self.workflow.add_activity(f"{tr('phase_recovered')} · {self.workflow.phase_label(evt.get('phase', ''))}")
         elif t in ("phase_skipped", "phase_rerun"):
             if t == "phase_skipped":
                 self.workflow.set_phase(evt.get("phase", ""), "skipped")
@@ -703,11 +1008,28 @@ class MainWindow(QtWidgets.QMainWindow):
                 ad.reply_provider = provider
 
     def _on_approval(self, req, fut) -> None:
-        ans = QtWidgets.QMessageBox.question(
-            self, tr("approval_needed"),
-            f"{getattr(req, 'action', '')}\n\n{getattr(req, 'detail', '')[:500]}",
-            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No)
-        ok = ans == QtWidgets.QMessageBox.StandardButton.Yes
+        if req.action == "approve_delivery":
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle(tr("approve_delivery"))
+            dialog.resize(680, 440)
+            layout = QtWidgets.QVBoxLayout(dialog)
+            view = QtWidgets.QPlainTextEdit(req.detail)
+            view.setReadOnly(True)
+            layout.addWidget(view)
+            buttons = QtWidgets.QDialogButtonBox(
+                QtWidgets.QDialogButtonBox.StandardButton.Yes |
+                QtWidgets.QDialogButtonBox.StandardButton.No)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Yes).setDefault(False)
+            buttons.button(QtWidgets.QDialogButtonBox.StandardButton.No).setDefault(True)
+            layout.addWidget(buttons)
+            ok = dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted
+        else:
+            ans = QtWidgets.QMessageBox.question(
+                self, tr("approval_needed"), f"{tr(req.action)}\n\n{req.detail[:1000]}",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No)
+            ok = ans == QtWidgets.QMessageBox.StandardButton.Yes
         self.loop_thread.loop.call_soon_threadsafe(
             lambda: fut.set_result(ok) if not fut.done() else None)
 
@@ -751,13 +1073,15 @@ class MainWindow(QtWidgets.QMainWindow):
         super().closeEvent(event)
 
 
-def run_gui() -> int:
+def run_gui(smoke: bool = False) -> int:
     app = QtWidgets.QApplication(sys.argv)
     ctx = build_app()
     set_language((ctx.settings.get("app") or {}).get("language", "zh"))
     theme_mod.apply(app, (ctx.settings.get("app") or {}).get("theme", "auto"))
     win = MainWindow(ctx)
     win.show()
+    if smoke:
+        QtCore.QTimer.singleShot(0, lambda: app.exit(0 if win.isVisible() else 2))
     try:
         return app.exec()
     finally:

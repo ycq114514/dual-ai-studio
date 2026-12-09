@@ -1,7 +1,10 @@
 """Per-task workspace + artifact registry with versioning and hashing."""
 from __future__ import annotations
 
+import difflib
 import hashlib
+import os
+import tempfile
 import json
 import shutil
 import time
@@ -105,13 +108,79 @@ class Workspace:
         )
         return art
 
+    def is_output(self, path: str | Path) -> bool:
+        output = self.root / "output"
+        return (not output.is_symlink() and Path(path).is_file()
+                and Path(path).resolve().is_relative_to(output.resolve()))
+
     def scan_outputs(self) -> List[Path]:
         out = []
         for d in ("output", "research", "intermediate", "review"):
-            for p in sorted(self.dir(d).glob("*")):
-                if p.is_file():
-                    out.append(p)
+            root = self.dir(d)
+            if root.is_symlink():
+                continue
+            out.extend(p for p in sorted(root.rglob("*"))
+                       if not p.is_symlink() and p.is_file() and self.contains(p))
         return out
+
+    def snapshot_output(self) -> None:
+        """Keep the first state of the task's output directory for comparison and restore."""
+        history = self.path("logs", "output-history")
+        baseline = history / "original"
+        if baseline.is_dir():
+            return
+        history.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=history) as tmp:
+            staged = Path(tmp) / "original"
+            staged.mkdir()
+            for path in self.scan_outputs():
+                if self.is_output(path):
+                    target = staged / path.relative_to(self.root / "output")
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(path, target)
+            os.replace(staged, baseline)
+
+    def _output_paths(self, path: Path) -> tuple[Path, Path | None]:
+        rel = path.absolute().relative_to(self.root / "output")
+        if not self.is_output(path) or path.absolute() != path.resolve():
+            raise ValueError("只能操作任务中的普通交付文件")
+        baseline = self.path("logs", "output-history/original")
+        if not baseline.is_dir():
+            raise ValueError("此任务没有执行前的文件快照")
+        original = safe_join(baseline, str(rel))
+        return rel, original if original.is_file() else None
+
+    def output_diff(self, path: Path) -> str:
+        rel, original = self._output_paths(path)
+        contents = []
+        for version in (original, path):
+            data = b""
+            if version is not None:
+                with version.open("rb") as stream:
+                    data = stream.read(128_001)
+            if len(data) > 128_000 or b"\0" in data:
+                return "文件过大或属于二进制格式，仅支持恢复。"
+            try:
+                contents.append(data.decode("utf-8").splitlines())
+            except UnicodeDecodeError:
+                return "文件不是 UTF-8 文本，仅支持恢复。"
+        diff = difflib.unified_diff(*contents, fromfile=f"执行前/{rel}", tofile=f"当前/{rel}",
+                                   lineterm="")
+        return "\n".join(diff) or "文件内容与执行前一致。"
+
+    def restore_output(self, path: Path) -> Path:
+        rel, original = self._output_paths(path)
+        backup = self.path("logs", f"output-history/{new_id('rollback_')}/{rel}")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if original is None:
+            os.replace(path, backup)
+        else:
+            shutil.copy2(path, backup)
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                staged = Path(tmp) / path.name
+                shutil.copy2(original, staged)
+                os.replace(staged, path)
+        return backup
 
     def write_json(self, subdir: str, filename: str, payload: Dict) -> Path:
         p = self.path(subdir, filename)

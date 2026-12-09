@@ -19,6 +19,7 @@ from security.approval import ApprovalGate
 from security.permissions import Budget, BudgetGuard
 from storage.artifact_manager import ArtifactManager
 from storage.history import export_json, export_markdown
+from storage.project_memory import ProjectMemory, project_key
 from core.fsutil import ensure_dir
 
 log = get_logger("dual-ai.tasks")
@@ -37,6 +38,7 @@ class TaskManager:
         self.agents = agents
         self.settings = settings or {}
         self.approval = approval or ApprovalGate(require_human=False)
+        self.projects = ProjectMemory(db)
         self.prompts = PromptLibrary(self.settings.get("prompts_dir"))
         self._controls: Dict[str, WorkflowControls] = {}
         self._tasks: Dict[str, asyncio.Task] = {}
@@ -66,9 +68,12 @@ class TaskManager:
 
     def engine(self, spec: Optional[TaskSpec] = None) -> WorkflowEngine:
         budget = BudgetGuard(Budget(
-            max_turns=int(self.settings.get("max_turns", 60)),
+            max_turns=int(spec.max_turns if spec and spec.max_turns is not None
+                          else (self.settings.get("budget") or {}).get("max_turns",
+                                                                      self.settings.get("max_turns", 60))),
             max_minutes=float((spec.timeout_minutes if spec else 60)),
-            max_cost_usd=float(self.settings.get("max_cost_usd", 0.0)),
+            max_cost_usd=float((self.settings.get("budget") or {}).get("max_cost_usd",
+                                                                   self.settings.get("max_cost_usd", 0.0))),
             allow_paid_api=bool(spec.allow_paid_api) if spec else False,
         ))
         return WorkflowEngine(
@@ -85,6 +90,9 @@ class TaskManager:
             "description": spec.description.strip(),
             "mode": spec.mode.value,
             "agents": sorted(spec.agents),
+            "roles": spec.roles,
+            "project": project_key(spec.project),
+            "acceptance": spec.acceptance,
         }, ensure_ascii=False, sort_keys=True)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
@@ -96,16 +104,51 @@ class TaskManager:
             return row
         return None
 
+    def _prepare_attachments(self, spec):
+        if not spec.attachments:
+            return
+        ws = self.artifacts.workspace(spec.id)
+        by_name = {}
+        for value in spec.attachments:
+            src = Path(value).expanduser().resolve()
+            key = src.name.casefold()
+            if key in by_name and by_name[key] != src:
+                raise ValueError(f"附件名称重复：{src.name}")
+            if not src.is_file():
+                raise ValueError(f"附件不可读取：{src.name}")
+            by_name[key] = src
+        spec.attachments = [str(ws.add_input(source)) for source in by_name.values()]
+
+    def enqueue(self, spec):
+        dup = self.find_duplicate(spec)
+        if dup:
+            raise DuplicateTask(f"相同任务已在运行或等待：{dup['id']}")
+        self._prepare_attachments(spec)
+        spec.extra.setdefault("fingerprint", self.fingerprint(spec))
+        ws = self.artifacts.workspace(spec.id)
+        self.db.save_task(spec.id, spec.title, spec.description, spec.mode.value,
+                          spec.to_dict(), TaskState.QUEUED.value, str(ws.root))
+        return spec.id
+
+    def claim_next(self):
+        row = self.db.claim_next_task()
+        if row:
+            return self.spec_from_row(row)
+        return None
+
     # ---------- run ----------
     async def start(self, spec: TaskSpec, controls: Optional[WorkflowControls] = None,
                     allow_duplicate: bool = False,
                     resume: Optional[Dict[str, Any]] = None) -> Tuple[str, asyncio.Task]:
+        if spec.id in self._tasks and not self._tasks[spec.id].done():
+            raise DuplicateTask(f"task already running: {spec.id}")
         dup = self.find_duplicate(spec)
-        if dup and not allow_duplicate:
+        if dup and dup["id"] != spec.id and not allow_duplicate:
             raise DuplicateTask(
                 f"identical task already running: {dup['id']} ({dup['state']}). "
                 "Resume it or pass allow_duplicate=True."
             )
+        self._prepare_attachments(spec)
         spec.extra.setdefault("fingerprint", self.fingerprint(spec))
         # persist before scheduling so duplicate detection and crash recovery work
         ws_root = self.artifacts.workspace(spec.id).root
@@ -118,11 +161,21 @@ class TaskManager:
 
         async def _run() -> TaskRuntime:
             if spec.mode == WorkflowMode.DEBATE:
-                rt = await DebateRunner(eng).run(spec, controls)
+                rt = await self._run_alternate(spec, controls, DebateRunner(eng))
             elif spec.mode == WorkflowMode.PARALLEL:
-                rt = await ParallelRunner(eng).run(spec, controls)
+                rt = await self._run_alternate(spec, controls, ParallelRunner(eng))
             else:
                 rt = await eng.run(spec, controls, resume=resume)
+            if rt.state == TaskState.COMPLETED and spec.project:
+                ws = self.artifacts.workspace(spec.id)
+                try:
+                    self.projects.remember_delivery(spec, [
+                        path.relative_to(ws.root).as_posix()
+                        for path in ws.scan_outputs() if ws.is_output(path)
+                    ])
+                except Exception as exc:
+                    log_event(log, "project history save failed", level=40,
+                              task=spec.id, error=str(exc)[:200])
             self._runtimes[spec.id] = rt
             return rt
 
@@ -130,6 +183,15 @@ class TaskManager:
         self._tasks[spec.id] = task
         log_event(log, "task started", task=spec.id, mode=spec.mode.value)
         return spec.id, task
+
+    async def _run_alternate(self, spec, controls, runner):
+        try:
+            return await asyncio.wait_for(runner.run(spec, controls), spec.timeout_minutes * 60)
+        except asyncio.TimeoutError:
+            error = f"task timeout after {spec.timeout_minutes} minutes"
+            self.db.update_task(spec.id, state=TaskState.FAILED.value, last_error=error)
+            BUS.emit("task_finished", task_id=spec.id, state=TaskState.FAILED.value, error=error)
+            return TaskRuntime(spec=spec, state=TaskState.FAILED, last_error=error)
 
     async def wait(self, task_id: str) -> TaskRuntime:
         t = self._tasks.get(task_id)
@@ -233,6 +295,13 @@ class TaskManager:
         if not row:
             raise KeyError(task_id)
         spec = self.spec_from_row(row)
+        if row["state"] in {TaskState.COMPLETED.value, TaskState.CANCELLED.value, TaskState.QUEUED.value}:
+            raise ValueError("已完成或已取消的任务不能继续")
+        if spec.mode in {WorkflowMode.DEBATE, WorkflowMode.PARALLEL}:
+            raise ValueError("此工作模式不支持断点恢复")
+        missing = set(spec.agents) - self.agents.keys()
+        if missing:
+            raise ValueError("任务所需 Agent 未配置：" + ", ".join(sorted(missing)))
         checkpoint = self.db.latest_checkpoint(task_id)
         log_event(log, "task resumed", task=task_id,
                   checkpoint_phase=(checkpoint or {}).get("phase"),

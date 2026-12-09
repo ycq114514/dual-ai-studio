@@ -99,7 +99,7 @@ class MockAdapter(BaseAdapter):
                 await on_delta(chunk)
 
         # behave like a real executor: actually produce a deliverable file
-        if cwd and self.scenario not in {"file_fail", "connect_fail"}:
+        if cwd and (options or {}).get("role") == "executor" and self.scenario not in {"file_fail", "connect_fail"}:
             try:
                 from core.fsutil import ensure_dir
                 out_dir = ensure_dir(Path(cwd) / "output")

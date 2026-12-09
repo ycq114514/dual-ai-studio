@@ -5,6 +5,8 @@ the orchestrator needs no changes.
 """
 from __future__ import annotations
 
+import sys
+
 from typing import Any, Callable, Dict, Optional
 
 from adapters.codex_cli_adapter import CodexCliAdapter
@@ -57,6 +59,8 @@ def _build_workbuddy_adapter(mode: str, config: Dict[str, Any]):
     if mode == "cdp":
         return WorkBuddyCdpAdapter(config.get("cdp") or config)
     if mode == "ax":
+        if sys.platform != "darwin":
+            raise AdapterNotReady("WorkBuddy Accessibility is available on macOS only. Use the official CLI.")
         return WorkBuddyAxAdapter(config.get("ax") or config)
     if mode == "manual":
         return ManualAdapter(config.get("manual") or config)

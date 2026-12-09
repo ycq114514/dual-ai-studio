@@ -74,11 +74,11 @@ class ApprovalGate:
         raise ApprovalRequired(action, detail)
 
     async def request(self, action: str, detail: str = "", task_id: Optional[str] = None,
-                      agent: Optional[str] = None) -> bool:
+                      agent: Optional[str] = None, *, force: bool = False) -> bool:
         if action in self.auto_approve:
             self._history.append((action, "auto", detail))
             return True
-        if not self.require_human:
+        if not self.require_human and not force:
             self._history.append((action, "not-required", detail))
             return True
         if self.callback is None:
